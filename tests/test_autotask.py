@@ -366,6 +366,7 @@ def _make_probe_png(
     gray_split_gap: bool = False,
     blue_btn_range: tuple[float, float] | None = None,
     gray_pair_range: tuple[float, float] | None = None,
+    no_slots_banner: bool = False,
 ) -> bytes:
     """Build a compact RGB PNG matching Chrome WebView layout geometry for tests."""
     bg = bytes((255, 255, 255) if light_theme else (10, 12, 16))
@@ -388,6 +389,9 @@ def _make_probe_png(
             _fill(link_box_range[0], link_box_range[1], 0.10, 0.90, (255, 255, 255))
         else:
             _fill(link_box_range[0], link_box_range[1], 0.10, 0.90, (17, 18, 24))
+    if no_slots_banner:
+        banner_rgb = (255, 241, 218) if light_theme else (52, 38, 18)
+        _fill(0.785, 0.885, 0.10, 0.90, banner_rgb)
     if orange_range is not None:
         _fill(orange_range[0], orange_range[1], 0.10, 0.90, (235, 95, 20))
     if gray_pill_range is not None:
@@ -1076,6 +1080,216 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         self.assertAlmostEqual(bridge.taps[3][1], 876, delta=12)
         self.assertEqual(bridge.taps[4], (360, 1115))
         self.assertEqual(bridge.taps[5], (360, 1091))
+
+    def test_no_slots_banner_detected_and_auto_advances_without_tapping_link(self) -> None:
+        no_slots_light = _make_probe_png(
+            w=225, h=400, light_theme=True, orange_range=(0.902, 0.978), no_slots_banner=True
+        )
+        no_slots_dark = _make_probe_png(
+            w=225, h=480, light_theme=False, orange_range=(0.88, 0.94), no_slots_banner=True
+        )
+        start_png = _make_probe_png(w=225, h=400, light_theme=True, orange_range=(0.902, 0.978))
+        action_png = _make_probe_png(
+            w=225, h=400, light_theme=True, orange_range=(0.833, 0.909), link_box_range=(0.552, 0.617)
+        )
+        next_png = _make_probe_png(w=225, h=400, light_theme=True, orange_range=(0.814, 0.890))
+        ig_follow_png = _make_probe_png(w=225, h=400, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_done_png = _make_probe_png(w=225, h=400, light_theme=True, gray_pair_range=(0.66, 0.71))
+
+        self.assertEqual(probe_modal_layout(no_slots_light)[0], "MODAL_NO_SLOTS")
+        self.assertEqual(probe_modal_layout(no_slots_dark)[0], "MODAL_NO_SLOTS")
+
+        class _NoSlotsThenOkBridge:
+            backend_name = "su"
+
+            def __init__(self) -> None:
+                # Sequence: start -> click start_btn -> flips to no_slots -> click next -> start2 -> action -> ig_follow -> ig_done -> next
+                self.screen = "start_1"
+                self.taps: list[tuple[int, int]] = []
+                self.link_taps_before_action = 0
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK (uid=0(root), 720x1280)", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return parse_ui_xml(
+                    """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][720,1280]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/tasks" bounds="[80,40][500,90]" />
+    <node class="android.webkit.WebView" bounds="[0,100][720,1280]" />
+  </node>
+</hierarchy>"""
+                )
+
+            def capture_screen_png(self) -> bytes:
+                return {
+                    "start_1": start_png,
+                    "no_slots": no_slots_light,
+                    "start_2": start_png,
+                    "action": action_png,
+                    "ig_follow": ig_follow_png,
+                    "ig_done": ig_done_png,
+                    "next": next_png,
+                }[self.screen]
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                if abs(x - 260) <= 20 and abs(y - 748) <= 25:
+                    if self.screen != "action":
+                        self.link_taps_before_action += 1
+                    else:
+                        self.screen = "ig_follow"
+                elif abs(x - 360) <= 20 and abs(y - 1203) <= 20:
+                    if self.screen == "start_1":
+                        self.screen = "no_slots"
+                    elif self.screen == "no_slots":
+                        self.screen = "start_2"
+                    elif self.screen == "start_2":
+                        self.screen = "action"
+                elif self.screen == "ig_follow" and abs(y - 876) <= 30:
+                    self.screen = "ig_done"
+                elif self.screen == "action" and abs(x - 360) <= 20 and abs(y - 1115) <= 20:
+                    self.screen = "next"
+                elif self.screen == "next" and abs(x - 360) <= 20 and abs(y - 1091) <= 20:
+                    self.screen = "start_1"
+                return True
+
+            def press_back(self) -> bool:
+                if self.screen in ("ig_follow", "ig_done"):
+                    self.screen = "action"
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def take_screenshot(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        bridge = _NoSlotsThenOkBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        engine = AutoTaskEngine(bridge=bridge, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        engine.check_bridge()
+        engine._chrome_opaque = True
+        engine._in_modal_chain = True
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(bridge.link_taps_before_action, 0)
+        self.assertEqual(engine._consecutive_failures, 0)
+
+    def test_chrome_only_waits_for_slow_ig_render_without_ui_dump_hang(self) -> None:
+        action_png = _make_probe_png(
+            w=225, h=400, light_theme=True, orange_range=(0.833, 0.909), link_box_range=(0.552, 0.617)
+        )
+        blank_loading_png = _make_probe_png(w=225, h=400, light_theme=True)
+        ig_follow_png = _make_probe_png(w=225, h=400, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_done_png = _make_probe_png(w=225, h=400, light_theme=True, gray_pair_range=(0.66, 0.71))
+        next_png = _make_probe_png(w=225, h=400, light_theme=True, orange_range=(0.814, 0.890))
+
+        class _SlowIgTabBridge:
+            backend_name = "su"
+
+            def __init__(self) -> None:
+                self.screen = "action"
+                self.wait_polls = 0
+                self.dump_calls_during_wait = 0
+                self.taps: list[tuple[int, int]] = []
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                if self.screen == "loading":
+                    self.dump_calls_during_wait += 1
+                return None
+
+            def capture_screen_png(self) -> bytes:
+                if self.screen == "loading":
+                    self.wait_polls += 1
+                    if self.wait_polls >= 6:
+                        self.screen = "ig_follow"
+                return {
+                    "action": action_png,
+                    "loading": blank_loading_png,
+                    "ig_follow": ig_follow_png,
+                    "ig_done": ig_done_png,
+                    "next": next_png,
+                }[self.screen]
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                if self.screen == "action" and abs(x - 260) <= 20 and abs(y - 748) <= 25:
+                    self.screen = "loading"
+                elif self.screen == "ig_follow" and abs(y - 876) <= 30:
+                    self.screen = "ig_done"
+                elif self.screen == "action" and abs(x - 360) <= 20 and abs(y - 1115) <= 20:
+                    self.screen = "next"
+                return True
+
+            def press_back(self) -> bool:
+                if self.screen in ("ig_follow", "ig_done"):
+                    self.screen = "action"
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def take_screenshot(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        bridge = _SlowIgTabBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        engine = AutoTaskEngine(bridge=bridge, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        engine.check_bridge()
+        self.assertTrue(engine.run_single_cycle())
+        self.assertGreaterEqual(bridge.wait_polls, 6)
+        # Only periodic fallback dump (at attempt 4), NOT every poll
+        self.assertLessEqual(bridge.dump_calls_during_wait, 1)
 
 
 if __name__ == "__main__":

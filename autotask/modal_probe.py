@@ -251,10 +251,40 @@ def _find_link_box_cy(rgb: bytes, w: int, h: int) -> int | None:
     return None
 
 
-def probe_modal_layout(png_bytes: bytes) -> tuple[str, int | None]:
-    """Classify Chrome pr.social screen into (layout, link_box_cy_px).
+def _has_no_slots_banner(rgb: bytes, w: int, h: int) -> bool:
+    """Detect the 'Đã hết chỗ' amber/cream alert box directly above the bottom CTA button."""
+    y_start = int(h * 0.76)
+    y_end = int(h * 0.895)
+    x_left = int(w * 0.14)
+    x_right = int(w * 0.86)
+    x_step = max(2, w // 120)
+    y_step = max(2, h // 400)
+    sample_cols = max(1, (x_right - x_left) // x_step)
+    min_hits = max(8, int(sample_cols * 0.55))
 
-    layout is one of: 'UNKNOWN', 'TASK_LIST', 'MODAL_COUNTDOWN', 'MODAL_START', 'MODAL_ACTION'.
+    banner_rows = 0
+    for y in range(y_start, y_end, y_step):
+        row = y * w * 3
+        hits = 0
+        for x in range(x_left, x_right, x_step):
+            idx = row + x * 3
+            r, g, b = rgb[idx], rgb[idx + 1], rgb[idx + 2]
+            is_light_amber = r >= 242 and 228 <= g <= 249 and 195 <= b <= 228 and (r - b) >= 20
+            is_dark_amber = 28 <= r <= 75 and 20 <= g <= 58 and b <= 32 and (r - b) >= 10
+            if is_light_amber or is_dark_amber:
+                hits += 1
+        if hits >= min_hits:
+            banner_rows += 1
+            if banner_rows >= 4:
+                return True
+    return False
+
+
+def probe_modal_layout(png_bytes: bytes) -> tuple[str, int | None]:
+    """Classify Chrome pr.social screen into (layout, link_box_or_btn_cy_px).
+
+    layout is one of:
+    'UNKNOWN', 'TASK_LIST', 'MODAL_COUNTDOWN', 'MODAL_START', 'MODAL_NO_SLOTS', 'MODAL_ACTION'.
     """
     info = _inspect_png(png_bytes)
     if info is None:
@@ -335,6 +365,9 @@ def probe_modal_layout(png_bytes: bytes) -> tuple[str, int | None]:
     if orange_ys:
         cy_ratio = ((min(orange_ys) + max(orange_ys)) / 2.0) / h
         if cy_ratio >= start_threshold:
+            if _has_no_slots_banner(rgb, w, h):
+                btn_cy = (min(orange_ys) + max(orange_ys)) // 2
+                return ("MODAL_NO_SLOTS", btn_cy)
             return ("MODAL_START", None)
         return ("MODAL_ACTION", _find_link_box_cy(rgb, w, h))
 

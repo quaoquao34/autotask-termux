@@ -57,6 +57,7 @@ class AutoTaskEngine:
         self._screen_h = state.screen_height
         self._in_modal_chain = False
         self._chrome_opaque = False
+        self._skipped_no_slots = False
         self._installed_social_cache: dict[str, bool] = {}
         self._cached_ig_web_probe: tuple[str, tuple[int, int] | None] | None = None
 
@@ -116,7 +117,7 @@ class AutoTaskEngine:
 
     def open_target_site(self, tasks_page: bool = False) -> bool:
         url = self.config.tasks_url if tasks_page else self.config.ref_url
-        pkg = None if self.config.browser_package == "auto" else self.config.browser_package
+        pkg = self._detect_browser_package("")
         ok = self.bridge.open_url(url, package=pkg)
         if ok:
             self._log("INFO", f"Đã mở trình duyệt tới {url}")
@@ -141,6 +142,7 @@ class AutoTaskEngine:
         self._consecutive_failures = 0
         self._in_modal_chain = False
         self._chrome_opaque = False
+        self._skipped_no_slots = False
         self._installed_social_cache.clear()
         self._cached_ig_web_probe = None
         self._set_status(EngineStatus.RUNNING, "ENGINE STARTED — sẵn sàng nhận task")
@@ -305,6 +307,7 @@ class AutoTaskEngine:
         deadline = time.monotonic() + min(5.0, self.config.load_timeout_sec)
         max_polls = 14
         retried_modal = False
+        self._skipped_no_slots = False
         for attempt in range(1, max_polls + 1):
             if time.monotonic() >= deadline or self._stop_event.is_set():
                 break
@@ -318,6 +321,10 @@ class AutoTaskEngine:
             elif attempt == 3 and not retried_modal:
                 retried_modal = True
                 layout, link_cy = self._probe_chrome_layout()
+                if layout == "MODAL_NO_SLOTS":
+                    self._tap_no_slots_next(link_cy)
+                    self._skipped_no_slots = True
+                    return False
                 if layout in ("MODAL_COUNTDOWN", "MODAL_START", "TASK_LIST") and allow_start_retry:
                     res = self._retry_pr_social_modal_start(layout)
                     if res == "STOPPED":
@@ -349,6 +356,83 @@ class AutoTaskEngine:
                         )
         return False
 
+    def _tap_no_slots_next(self, btn_cy: int | None = None) -> bool:
+        """Click 'Nhiệm vụ tiếp theo →' on a 'Đã hết chỗ' alert modal."""
+        self._log("INFO", "Task đã hết chỗ -> tự động bấm Nhiệm vụ tiếp theo")
+        bx, default_by = self.config.resolve_tap_point(
+            "start_btn", self._screen_w, self._screen_h
+        )
+        by = (
+            btn_cy
+            if btn_cy is not None and int(0.82 * self._screen_h) <= btn_cy <= int(0.98 * self._screen_h)
+            else default_by
+        )
+        self._set_status(EngineStatus.RUNNING, f"Đã hết chỗ -> Nhiệm vụ tiếp theo ({bx}, {by})")
+        self.bridge.tap(bx, by, jitter=self.config.human_jitter)
+        self._in_modal_chain = True
+        return not self._wait(1.6)
+
+    def _skip_consecutive_no_slots(self, initial_btn_cy: int | None = None) -> tuple[str, int | None]:
+        """Advance through consecutive 'Đã hết chỗ' alerts up to 6 times."""
+        param = initial_btn_cy
+        for _ in range(6):
+            if not self._tap_no_slots_next(param):
+                return ("STOPPED", None)
+            layout, param = self._probe_chrome_layout()
+            if layout != "MODAL_NO_SLOTS":
+                return (layout, param)
+        return ("MODAL_NO_SLOTS", param)
+
+    def _start_modal_and_open_link(self) -> str:
+        """Click Bắt đầu, safely handle countdown or 'Đã hết chỗ', then open social link.
+
+        Returns 'LINK_TAPPED' | 'SKIPPED_NO_SLOTS' | 'STOPPED'.
+        """
+        has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
+        for _ in range(6):
+            self._tap_point("start_btn", "Bấm Bắt đầu")
+            if self._wait(1.2):
+                return "STOPPED"
+            if not has_cap:
+                self._tap_point("link_btn", "Bấm link mở app")
+                return "LINK_TAPPED"
+
+            layout, param = self._probe_chrome_layout()
+            if layout == "MODAL_ACTION":
+                self._tap_detected_link(param)
+                return "LINK_TAPPED"
+            if layout == "MODAL_NO_SLOTS":
+                layout2, param2 = self._skip_consecutive_no_slots(param)
+                if layout2 == "STOPPED":
+                    return "STOPPED"
+                if layout2 == "MODAL_ACTION":
+                    self._tap_detected_link(param2)
+                    return "LINK_TAPPED"
+                if layout2 == "MODAL_COUNTDOWN":
+                    if self._wait(2.5):
+                        return "STOPPED"
+                    continue
+                if layout2 == "TASK_LIST":
+                    self._tap_point("task_card", "Bấm thẻ nhiệm vụ đầu")
+                    if self._wait(0.85):
+                        return "STOPPED"
+                    continue
+                if layout2 == "MODAL_NO_SLOTS":
+                    return "SKIPPED_NO_SLOTS"
+                continue
+            if layout == "MODAL_COUNTDOWN":
+                if self._wait(2.2):
+                    return "STOPPED"
+                continue
+            if layout == "MODAL_START":
+                if self._wait(0.6):
+                    return "STOPPED"
+                continue
+            self._tap_point("link_btn", "Bấm link mở app")
+            return "LINK_TAPPED"
+
+        return "SKIPPED_NO_SLOTS"
+
     def _wait_for_chrome_social_tab(
         self,
         platform: Platform,
@@ -357,14 +441,21 @@ class AutoTaskEngine:
     ) -> bool:
         """Wait for social profile page (e.g. instagram.com) to load inside a Chrome tab."""
         self._cached_ig_web_probe = None
-        deadline = time.monotonic() + min(7.0, self.config.load_timeout_sec)
+        self._skipped_no_slots = False
+        deadline = time.monotonic() + min(12.0, self.config.load_timeout_sec)
         retried_modal = False
         link_retried = False
-        for attempt in range(1, 14):
+        for attempt in range(1, 24):
             if time.monotonic() >= deadline or self._stop_event.is_set():
                 break
-            if self._wait(0.55):
+            if self._wait(0.5):
                 return False
+
+            fg = self.bridge.get_foreground_package()
+            if "android" in fg and fg != "com.android.chrome" and "browser" not in fg:
+                dummy_task = TaskItem(platform=platform, action=TaskAction.FOLLOW)
+                self._handle_link_open_fallback(screen, dummy_task, attempt)
+                continue
 
             png = self._capture_chrome_png()
             if png:
@@ -374,10 +465,14 @@ class AutoTaskEngine:
                     return True
 
                 layout, link_cy = self._probe_modal_from_png(png)
+                if layout == "MODAL_NO_SLOTS":
+                    self._tap_no_slots_next(link_cy)
+                    self._skipped_no_slots = True
+                    return False
                 if layout == "MODAL_ACTION" and attempt >= 2 and not link_retried:
                     link_retried = True
                     self._tap_detected_link(link_cy)
-                    deadline = max(deadline, time.monotonic() + 5.0)
+                    deadline = max(deadline, time.monotonic() + 7.0)
                     continue
                 if layout in ("MODAL_START", "MODAL_COUNTDOWN") and allow_start_retry and not retried_modal:
                     retried_modal = True
@@ -385,7 +480,7 @@ class AutoTaskEngine:
                     if res == "STOPPED":
                         return False
                     if res in ("LINK_TAPPED", "STARTED"):
-                        deadline = max(deadline, time.monotonic() + 5.0)
+                        deadline = max(deadline, time.monotonic() + 7.0)
                     if res == "STARTED":
                         png2 = self._capture_chrome_png()
                         if png2:
@@ -393,10 +488,18 @@ class AutoTaskEngine:
                             if ig2 in ("FOLLOW_BTN", "ALREADY_FOLLOWING"):
                                 self._cached_ig_web_probe = (ig2, pt2)
                                 return True
+                            lay2, cy2 = self._probe_modal_from_png(png2)
+                            if lay2 == "MODAL_NO_SLOTS":
+                                self._tap_no_slots_next(cy2)
+                                self._skipped_no_slots = True
+                                return False
                         self._tap_point("link_btn", f"Bấm link mở {platform.display_name}")
                     continue
+                # Skip slow uiautomator dumps while page is rendering in Chrome when PNG capture works
+                if attempt not in (4, 9):
+                    continue
 
-            root = self._dump_ui(fast=True, timeout=3.0)
+            root = self._dump_ui(fast=True, timeout=2.5)
             if root is not None:
                 cur = analyze_pr_social_screen(root, self._enabled_platforms())
                 url_low = cur.url_bar_text.lower()
@@ -404,7 +507,7 @@ class AutoTaskEngine:
                     dom in url_low
                     for dom in ("instagram.com", "tiktok.com", "youtube.com", "youtu.be")
                 ):
-                    if png is None or attempt >= 5:
+                    if png is None or attempt >= 9:
                         return True
                 elif (
                     cur.screen_type == PrSocialScreenType.TASK_STARTED_WAIT
@@ -426,44 +529,46 @@ class AutoTaskEngine:
         plat_name = task.platform.display_name
         self._set_status(EngineStatus.RUNNING, f"{plat_name} (Chrome): kiểm tra nút theo dõi...")
 
-        root = self._dump_ui(fast=True, timeout=3.0)
-        if root is not None:
-            probe = probe_social_screen(task.platform, root, task.action)
-            if probe.ready:
-                if probe.unavailable_reason:
-                    return (False, f"{plat_name}: {probe.unavailable_reason}")
-                if probe.already_done:
-                    self._log("INFO", f"{plat_name} (Chrome): đã {task.action.vi_label} từ trước")
-                    return (True, "OK")
-                if probe.action_node is not None:
-                    delay = random.uniform(
-                        self.config.action_delay_min, self.config.action_delay_max
-                    )
-                    if self._wait(delay):
-                        return (False, "Đã dừng")
-                    self.bridge.tap(
-                        probe.action_node.bounds.cx,
-                        probe.action_node.bounds.cy,
-                        jitter=self.config.human_jitter,
-                    )
-                    self._log("INFO", f"{plat_name} (Chrome): đã bấm {task.action.vi_label} {task.handle}")
-                    if self._wait(0.7):
-                        return (False, "Đã dừng")
-                    return (True, "OK")
-
         ig_status = "UNKNOWN"
         ig_pt: tuple[int, int] | None = None
         if self._cached_ig_web_probe is not None:
             ig_status, ig_pt = self._cached_ig_web_probe
             self._cached_ig_web_probe = None
 
-        if ig_status == "UNKNOWN" and callable(getattr(self.bridge, "capture_screen_png", None)):
+        has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
+        if ig_status == "UNKNOWN" and has_cap:
             for _ in range(4):
                 ig_status, ig_pt = self._probe_ig_web_layout()
                 if ig_status != "UNKNOWN":
                     break
                 if self._wait(0.6):
                     return (False, "Đã dừng")
+
+        if ig_status == "UNKNOWN":
+            root = self._dump_ui(fast=True, timeout=2.5)
+            if root is not None:
+                probe = probe_social_screen(task.platform, root, task.action)
+                if probe.ready:
+                    if probe.unavailable_reason:
+                        return (False, f"{plat_name}: {probe.unavailable_reason}")
+                    if probe.already_done:
+                        self._log("INFO", f"{plat_name} (Chrome): đã {task.action.vi_label} từ trước")
+                        return (True, "OK")
+                    if probe.action_node is not None:
+                        delay = random.uniform(
+                            self.config.action_delay_min, self.config.action_delay_max
+                        )
+                        if self._wait(delay):
+                            return (False, "Đã dừng")
+                        self.bridge.tap(
+                            probe.action_node.bounds.cx,
+                            probe.action_node.bounds.cy,
+                            jitter=self.config.human_jitter,
+                        )
+                        self._log("INFO", f"{plat_name} (Chrome): đã bấm {task.action.vi_label} {task.handle}")
+                        if self._wait(0.7):
+                            return (False, "Đã dừng")
+                        return (True, "OK")
 
         if ig_status == "ALREADY_FOLLOWING":
             self._log("INFO", f"{plat_name} (Chrome): đã theo dõi từ trước")
@@ -525,8 +630,9 @@ class AutoTaskEngine:
                 if probe_ig_web_screen(png)[0] in ("FOLLOW_BTN", "ALREADY_FOLLOWING"):
                     continue
                 layout, _ = probe_modal_layout(png)
-                if layout in ("MODAL_ACTION", "MODAL_START", "MODAL_COUNTDOWN"):
+                if layout in ("MODAL_ACTION", "MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS"):
                     return True
+                continue
 
             root = self._dump_ui(fast=True, timeout=2.5)
             if root is not None:
@@ -638,29 +744,43 @@ class AutoTaskEngine:
                 with self._lock:
                     self.state.current_task = task
                 layout, link_cy = self._probe_chrome_layout()
+                if layout == "MODAL_NO_SLOTS":
+                    layout, link_cy = self._skip_consecutive_no_slots(link_cy)
+                    if layout == "STOPPED":
+                        return False
                 if layout == "MODAL_ACTION":
                     # Already in "Đang làm" state: never tap start_btn onto "Liên kết không hoạt động"
                     self._tap_detected_link(link_cy)
+                elif layout == "MODAL_NO_SLOTS":
+                    self._consecutive_failures = 0
+                    self._in_modal_chain = True
+                    return True
                 elif layout == "MODAL_COUNTDOWN":
                     if self._wait(2.2):
                         return False
-                    self._tap_point("start_btn", "Bấm Bắt đầu")
-                    if self._wait(1.2):
+                    res = self._start_modal_and_open_link()
+                    if res == "STOPPED":
                         return False
-                    self._tap_point("link_btn", "Bấm link mở app")
+                    if res == "SKIPPED_NO_SLOTS":
+                        self._consecutive_failures = 0
+                        return True
                 elif layout == "MODAL_START":
-                    self._tap_point("start_btn", "Bấm Bắt đầu")
-                    if self._wait(1.2):
+                    res = self._start_modal_and_open_link()
+                    if res == "STOPPED":
                         return False
-                    self._tap_point("link_btn", "Bấm link mở app")
+                    if res == "SKIPPED_NO_SLOTS":
+                        self._consecutive_failures = 0
+                        return True
                 else:
                     self._tap_point("task_card", "Bấm thẻ nhiệm vụ đầu")
                     if self._wait(0.85):
                         return False
-                    self._tap_point("start_btn", "Bấm Bắt đầu")
-                    if self._wait(1.2):
+                    res = self._start_modal_and_open_link()
+                    if res == "STOPPED":
                         return False
-                    self._tap_point("link_btn", "Bấm link mở app")
+                    if res == "SKIPPED_NO_SLOTS":
+                        self._consecutive_failures = 0
+                        return True
             elif screen.screen_type == PrSocialScreenType.TASK_LIST:
                 task = screen.top_card_task or TaskItem(
                     self._primary_enabled_platform(), TaskAction.FOLLOW, handle="@task"
@@ -721,28 +841,42 @@ class AutoTaskEngine:
             with self._lock:
                 self.state.current_task = task
             layout, link_cy = self._probe_chrome_layout()
+            if layout == "MODAL_NO_SLOTS":
+                layout, link_cy = self._skip_consecutive_no_slots(link_cy)
+                if layout == "STOPPED":
+                    return False
             if layout == "MODAL_ACTION":
                 self._tap_detected_link(link_cy)
+            elif layout == "MODAL_NO_SLOTS":
+                self._consecutive_failures = 0
+                self._in_modal_chain = True
+                return True
             elif layout == "MODAL_COUNTDOWN":
                 if self._wait(1.8):
                     return False
-                self._tap_point("start_btn", "Bấm Bắt đầu")
-                if self._wait(1.2):
+                res = self._start_modal_and_open_link()
+                if res == "STOPPED":
                     return False
-                self._tap_point("link_btn", "Bấm link mở app")
+                if res == "SKIPPED_NO_SLOTS":
+                    self._consecutive_failures = 0
+                    return True
             elif layout == "TASK_LIST":
                 self._tap_point("task_card", "Bấm thẻ nhiệm vụ đầu")
                 if self._wait(0.85):
                     return False
-                self._tap_point("start_btn", "Bấm Bắt đầu")
-                if self._wait(1.2):
+                res = self._start_modal_and_open_link()
+                if res == "STOPPED":
                     return False
-                self._tap_point("link_btn", "Bấm link mở app")
+                if res == "SKIPPED_NO_SLOTS":
+                    self._consecutive_failures = 0
+                    return True
             else:
-                self._tap_point("start_btn", "Bấm Bắt đầu")
-                if self._wait(1.2):
+                res = self._start_modal_and_open_link()
+                if res == "STOPPED":
                     return False
-                self._tap_point("link_btn", "Bấm link mở app")
+                if res == "SKIPPED_NO_SLOTS":
+                    self._consecutive_failures = 0
+                    return True
 
         if task is None:
             return False
@@ -757,7 +891,16 @@ class AutoTaskEngine:
                 task.platform, screen=screen, allow_start_retry=True
             )
         )
+        if self._skipped_no_slots:
+            self._skipped_no_slots = False
+            self._consecutive_failures = 0
+            self._in_modal_chain = True
+            return True
         if not opened:
+            if chrome_social and callable(getattr(self.bridge, "capture_screen_png", None)):
+                png_err = self._capture_chrome_png()
+                if png_err and probe_ig_web_screen(png_err)[0] != "UNKNOWN":
+                    self._return_to_pr_social_tab()
             self._in_modal_chain = False
             fail_msg = (
                 "Không mở được trang MXH trên Chrome"
@@ -1034,7 +1177,7 @@ class AutoTaskEngine:
         screen = analyze_pr_social_screen(root, self._enabled_platforms())
         if screen.screen_type == PrSocialScreenType.NOT_PR_SOCIAL:
             self._log("INFO", "Chưa thấy pr.social — đang mở tab pr.social/tasks")
-            pkg = None if self.config.browser_package == "auto" else self.config.browser_package
+            pkg = self._detect_browser_package(fg)
             self.bridge.open_url(self.config.tasks_url, package=pkg)
             if self._wait(2.5):
                 return None
@@ -1136,17 +1279,27 @@ class AutoTaskEngine:
 
         # 1. Android "Open with" / app chooser dialog
         if "android" in fg and fg != "com.android.chrome":
-            app_hits = find_by_text(root, (task.platform.display_name,), exact=False)
+            preferred = (
+                ("chrome", "trình duyệt")
+                if self._should_use_chrome_social(task.platform)
+                else (task.platform.display_name,)
+            )
+            app_hits = find_by_text(root, preferred, exact=False)
             if app_hits:
                 t = app_hits[0].clickable_target()
                 self.bridge.tap(t.bounds.cx, t.bounds.cy, jitter=False)
-                return
+                self._wait(0.4)
+                root2 = self._dump_ui(fast=True, timeout=2.5)
+                if root2 is not None:
+                    root = root2
             once_hits = find_by_text(
-                root, ("chỉ một lần", "just once", "mở", "open"), exact=True
+                root, ("chỉ một lần", "just once", "luôn chọn", "always", "mở", "open"), exact=True
             )
             if once_hits:
                 t = once_hits[0].clickable_target()
                 self.bridge.tap(t.bounds.cx, t.bounds.cy, jitter=False)
+                return
+            if app_hits:
                 return
 
         # 2. Browser prompt or browser navigated to social web URL instead of native app
