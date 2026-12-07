@@ -1,0 +1,1082 @@
+"""Unit and integration tests for AUTOTASK PRO (Termux Edition)."""
+
+from __future__ import annotations
+
+import struct
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+from unittest import mock
+
+import main as app_main
+from autotask.bridge import AndroidShellBridge, BridgeStatus, CommandResult
+from autotask.demo import DemoBridge
+from autotask.engine import AutoTaskEngine
+from autotask.modal_probe import parse_png_rgb, probe_ig_web_screen, probe_modal_layout
+from autotask.models import EngineConfig, EngineState, EngineStatus, Platform, TaskAction
+from autotask.platforms import find_picker_latest_image, probe_instagram, probe_tiktok, probe_youtube
+from autotask.pr_social import PrSocialScreenType, analyze_pr_social_screen
+from autotask.storage import Storage
+from autotask.ui_parser import parse_ui_xml
+
+
+class TestUiParser(unittest.TestCase):
+    def test_parse_with_prefix_and_clickable_ancestor(self) -> None:
+        raw = """UI hierchary dumped to: /data/local/tmp/ui.xml
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node clickable="true" bounds="[40,600][1040,860]" class="android.view.View">
+    <node clickable="false" text="Theo dõi trên Instagram" bounds="[80,640][600,700]" class="android.widget.TextView" />
+  </node>
+</hierarchy>"""
+        root = parse_ui_xml(raw)
+        self.assertIsNotNone(root)
+        assert root is not None
+        leaf = root.children[0].children[0]
+        target = leaf.clickable_target()
+        self.assertTrue(target.clickable)
+        self.assertEqual(target.bounds.cx, 540)
+        self.assertEqual(target.bounds.cy, 730)
+
+
+class TestPrSocialAnalyzer(unittest.TestCase):
+    def test_task_list_filters_enabled_platform(self) -> None:
+        xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][1080,2400]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/tasks" bounds="[100,80][960,150]" />
+    <node text="PR Nhiệm vụ" bounds="[60,220][400,280]" />
+    <node clickable="true" bounds="[40,600][1040,820]">
+      <node text="Theo dõi trên TikTok" bounds="[80,620][620,680]" />
+      <node text="@asalesleader · còn 481" bounds="[80,690][620,740]" />
+      <node text="$0.0021" bounds="[840,640][1000,700]" />
+    </node>
+    <node clickable="true" bounds="[40,860][1040,1080]">
+      <node text="Theo dõi trên Instagram" bounds="[80,880][620,940]" />
+      <node text="@alexbplanet · còn 111" bounds="[80,950][620,1000]" />
+      <node text="$0.0019" bounds="[840,900][1000,960]" />
+    </node>
+  </node>
+</hierarchy>"""
+        root = parse_ui_xml(xml)
+        # Only Instagram enabled -> must skip TikTok card at top and pick Instagram card
+        screen = analyze_pr_social_screen(root, {Platform.INSTAGRAM})
+        self.assertEqual(screen.screen_type, PrSocialScreenType.TASK_LIST)
+        self.assertIsNotNone(screen.top_card_task)
+        assert screen.top_card_task is not None
+        self.assertEqual(screen.top_card_task.platform, Platform.INSTAGRAM)
+        self.assertEqual(screen.top_card_task.handle, "@alexbplanet")
+        self.assertAlmostEqual(screen.top_card_task.reward_usd, 0.0019)
+
+    def test_detects_login_or_turnstile_and_halts(self) -> None:
+        xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][1080,2400]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/login" bounds="[100,80][960,150]" />
+    <node text="Verify you are human" bounds="[120,900][900,980]" />
+  </node>
+</hierarchy>"""
+        screen = analyze_pr_social_screen(parse_ui_xml(xml))
+        self.assertEqual(screen.screen_type, PrSocialScreenType.LOGIN_OR_CAPTCHA)
+
+    def test_detects_tiktok_screenshot_requirement(self) -> None:
+        xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][1080,2400]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/tasks" bounds="[100,80][960,150]" />
+    <node text="Theo dõi trên TikTok" bounds="[160,1100][800,1160]" />
+    <node text="@asalesleader" bounds="[160,1170][600,1220]" />
+    <node text="$0.0021" bounds="[80,1320][250,1380]" />
+    <node text="Thêm ảnh chụp màn hình" clickable="true" bounds="[80,1650][1000,1800]" />
+    <node text="Kiểm tra lượt theo dõi của tôi" clickable="true" bounds="[80,2040][1000,2180]" />
+  </node>
+</hierarchy>"""
+        screen = analyze_pr_social_screen(parse_ui_xml(xml))
+        self.assertEqual(screen.screen_type, PrSocialScreenType.TASK_STARTED_WAIT)
+        self.assertIsNotNone(screen.upload_button)
+        self.assertIsNotNone(screen.verify_button)
+        assert screen.current_task is not None
+        self.assertTrue(screen.current_task.requires_screenshot)
+
+    def test_started_modal_with_truncated_link_and_no_screenshot_ig(self) -> None:
+        xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][1080,2400]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/tasks" bounds="[100,80][960,150]" />
+    <node bounds="[0,760][1080,2260]">
+      <node text="Theo dõi trên Instagram" bounds="[160,820][800,880]" />
+      <node text="Đang làm" bounds="[160,890][360,940]" />
+      <node text="@studiosadish" bounds="[380,890][700,940]" />
+      <node text="$0.0021" bounds="[80,1050][260,1110]" />
+      <node text="Mở trang cá nhân và theo dõi" bounds="[160,1280][820,1340]" />
+      <node clickable="true" text="www.instagram...." bounds="[80,1380][840,1490]" />
+      <node clickable="true" content-desc="Copy" bounds="[860,1380][1000,1490]" />
+      <node text="Chúng tôi tự kiểm tra. Không cần ảnh chụp màn hình." bounds="[80,1700][980,1780]" />
+      <node clickable="true" text="Kiểm tra lượt theo dõi của tôi" bounds="[80,1960][1000,2100]" />
+      <node clickable="true" text="Hủy nhiệm vụ" bounds="[120,2140][440,2210]" />
+    </node>
+  </node>
+</hierarchy>"""
+        screen = analyze_pr_social_screen(parse_ui_xml(xml))
+        self.assertEqual(screen.screen_type, PrSocialScreenType.TASK_STARTED_WAIT)
+        self.assertIsNotNone(screen.profile_link_node)
+        assert screen.profile_link_node is not None
+        self.assertLess(screen.profile_link_node.bounds.cx, 850)
+        self.assertEqual(screen.extracted_url, "")
+        self.assertIsNotNone(screen.verify_button)
+        assert screen.current_task is not None
+        self.assertEqual(screen.current_task.platform, Platform.INSTAGRAM)
+        self.assertEqual(screen.current_task.handle, "@studiosadish")
+        self.assertFalse(screen.current_task.requires_screenshot)
+
+    def test_start_modal_ignores_prose_and_background_cards(self) -> None:
+        xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][1080,2400]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/tasks" bounds="[100,80][960,150]" />
+    <node text="PR Nhiệm vụ" bounds="[60,220][400,280]" />
+    <node bounds="[40,1500][1040,1700]">
+      <node text="Theo dõi trên Instagram" bounds="[80,1520][620,1580]" />
+      <node text="@burgerspotting · còn 8,514" bounds="[80,1590][620,1640]" />
+      <node text="$0.0099" bounds="[840,1540][1000,1600]" />
+    </node>
+    <node bounds="[0,850][1080,2260]">
+      <node text="Theo dõi trên Instagram" bounds="[160,960][800,1030]" />
+      <node text="@kilic.ai" bounds="[160,1040][500,1090]" />
+      <node text="$0.0029" bounds="[80,1220][260,1280]" />
+      <node clickable="true" text="Liên kết sẽ mở sau khi bạn bắt đầu." bounds="[80,1550][880,1620]" />
+      <node text="Chúng tôi tự kiểm tra. Không cần ảnh chụp màn hình." bounds="[80,1800][980,1880]" />
+      <node clickable="true" text="Bắt đầu · $0.0029" bounds="[80,2060][1000,2200]" />
+    </node>
+  </node>
+</hierarchy>"""
+        screen = analyze_pr_social_screen(parse_ui_xml(xml))
+        self.assertEqual(screen.screen_type, PrSocialScreenType.TASK_MODAL_START)
+        self.assertIsNotNone(screen.start_button)
+        assert screen.start_button is not None
+        self.assertEqual(screen.start_button.text, "Bắt đầu · $0.0029")
+        assert screen.current_task is not None
+        self.assertEqual(screen.current_task.handle, "@kilic.ai")
+        self.assertAlmostEqual(screen.current_task.reward_usd, 0.0029)
+        self.assertFalse(screen.current_task.requires_screenshot)
+
+
+class TestPlatforms(unittest.TestCase):
+    def test_instagram_profile_ignores_following_stats_label(self) -> None:
+        xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.instagram.android" bounds="[0,0][1080,2400]">
+    <node text="studiosadish" bounds="[120,140][600,200]" />
+    <node text="263" bounds="[400,320][520,370]" />
+    <node text="bài viết" bounds="[400,375][550,420]" />
+    <node text="209K" bounds="[580,320][720,370]" />
+    <node text="người theo dõi" bounds="[560,375][780,420]" />
+    <node clickable="true" bounds="[800,315][1020,425]">
+      <node text="637" bounds="[820,320][940,370]" />
+      <node text="đang theo dõi" bounds="[800,375][1020,420]" />
+    </node>
+    <node clickable="true" text="Theo dõi" bounds="[60,960][400,1050]" />
+    <node clickable="true" text="Nhắn tin" bounds="[420,960][730,1050]" />
+  </node>
+</hierarchy>"""
+        probe = probe_instagram(parse_ui_xml(xml), TaskAction.FOLLOW)
+        self.assertTrue(probe.ready)
+        self.assertFalse(probe.already_done)
+        self.assertIsNotNone(probe.action_node)
+        assert probe.action_node is not None
+        self.assertEqual(probe.action_node.text, "Theo dõi")
+        self.assertEqual(probe.action_node.bounds.cy, 1005)
+    def test_instagram_ignores_suggested_follow_buttons(self) -> None:
+        xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.instagram.android" bounds="[0,0][1080,2400]">
+    <node text="Chico Torrecilla" bounds="[120,300][600,360]" />
+    <node clickable="true" text="Theo dõi" bounds="[60,720][440,810]" />
+    <node clickable="true" text="Nhắn tin" bounds="[460,720][840,810]" />
+    <node text="Gợi ý cho bạn" bounds="[60,920][400,970]" />
+    <node clickable="true" text="Theo dõi" bounds="[90,1260][320,1340]" />
+    <node clickable="true" text="Theo dõi" bounds="[420,1260][650,1340]" />
+  </node>
+</hierarchy>"""
+        probe = probe_instagram(parse_ui_xml(xml), TaskAction.FOLLOW)
+        self.assertTrue(probe.ready)
+        self.assertFalse(probe.already_done)
+        self.assertIsNotNone(probe.action_node)
+        assert probe.action_node is not None
+        self.assertEqual(probe.action_node.bounds.cy, 765)
+
+    def test_instagram_already_following_truncated(self) -> None:
+        xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.instagram.android" bounds="[0,0][1080,2400]">
+    <node clickable="true" text="Đang theo..." bounds="[60,720][440,810]" />
+    <node text="Gợi ý cho bạn" bounds="[60,920][400,970]" />
+    <node clickable="true" text="Theo dõi" bounds="[90,1260][320,1340]" />
+  </node>
+</hierarchy>"""
+        probe = probe_instagram(parse_ui_xml(xml), TaskAction.FOLLOW)
+        self.assertTrue(probe.ready)
+        self.assertTrue(probe.already_done)
+        self.assertIsNone(probe.action_node)
+
+    def test_tiktok_and_youtube_probes(self) -> None:
+        tt_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.zhiliaoapp.musically" bounds="[0,0][1080,2400]">
+    <node clickable="true" text="Follow" bounds="[300,760][780,860]" />
+  </node>
+</hierarchy>"""
+        tt_probe = probe_tiktok(parse_ui_xml(tt_xml), TaskAction.FOLLOW)
+        self.assertTrue(tt_probe.ready)
+        self.assertIsNotNone(tt_probe.action_node)
+
+        yt_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.google.android.youtube" bounds="[0,0][1080,2400]">
+    <node clickable="true" text="Đăng ký" bounds="[60,640][400,720]" />
+  </node>
+</hierarchy>"""
+        yt_probe = probe_youtube(parse_ui_xml(yt_xml), TaskAction.SUBSCRIBE)
+        self.assertTrue(yt_probe.ready)
+        self.assertIsNotNone(yt_probe.action_node)
+
+    def test_photo_picker_latest_thumb(self) -> None:
+        picker_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.google.android.providers.media.module" bounds="[0,0][1080,2400]">
+    <node clickable="true" class="android.widget.ImageView" resource-id="com.google.android.providers.media.module:id/icon_thumbnail" bounds="[12,480][350,820]" />
+    <node clickable="true" class="android.widget.ImageView" resource-id="com.google.android.providers.media.module:id/icon_thumbnail" bounds="[360,480][700,820]" />
+    <node clickable="true" text="Thêm" bounds="[760,2150][1020,2260]" />
+  </node>
+</hierarchy>"""
+        thumb, confirm = find_picker_latest_image(parse_ui_xml(picker_xml))
+        self.assertIsNotNone(thumb)
+        self.assertIsNotNone(confirm)
+        assert thumb is not None and confirm is not None
+        self.assertEqual(thumb.bounds.x1, 12)
+        self.assertEqual(confirm.text, "Thêm")
+
+
+class _CaptchaBridge:
+    backend_name = "mock"
+
+    def check_connection(self) -> BridgeStatus:
+        return BridgeStatus(True, "mock", "ok")
+
+    def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+        return CommandResult(0, "", "")
+
+    def get_foreground_package(self) -> str:
+        return "com.android.chrome"
+
+    def dump_ui(self):
+        return parse_ui_xml(
+            """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][1080,2400]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/login" bounds="[100,80][960,150]" />
+    <node text="Verify you are human" bounds="[120,900][900,980]" />
+  </node>
+</hierarchy>"""
+        )
+
+    def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+        return True
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> bool:
+        return True
+
+    def press_back(self) -> bool:
+        return True
+
+    def open_url(self, url: str, package: str | None = None) -> bool:
+        return True
+
+    def bring_app_to_front(self, package: str) -> bool:
+        return True
+
+    def take_screenshot(self, remote_path: str) -> bool:
+        return True
+
+    def notify_toast(self, message: str) -> None:
+        return None
+
+
+class _RecordingCoordsBridge:
+    backend_name = "mock"
+
+    def __init__(self, *, allow_ig_ui: bool = False) -> None:
+        self.taps: list[tuple[int, int]] = []
+        self.dump_calls: list[tuple[bool, float | None]] = []
+        self.allow_ig_ui = allow_ig_ui
+        self._fg = "com.android.chrome"
+
+    def check_connection(self) -> BridgeStatus:
+        return BridgeStatus(True, "mock", "ok", screen_width=720, screen_height=1610)
+
+    def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+        return CommandResult(0, "", "")
+
+    def get_foreground_package(self) -> str:
+        return self._fg
+
+    def dump_ui(self, fast: bool = False, timeout: float | None = None):
+        self.dump_calls.append((fast, timeout))
+        if self.allow_ig_ui and self._fg == "com.instagram.android":
+            return None
+        return None
+
+    def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+        self.taps.append((x, y))
+        # Tapping link_btn (~260, 985) switches foreground to Instagram
+        if abs(x - 260) <= 30 and abs(y - 985) <= 30:
+            self._fg = "com.instagram.android"
+        return True
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> bool:
+        return True
+
+    def press_back(self) -> bool:
+        self._fg = "com.android.chrome"
+        return True
+
+    def open_url(self, url: str, package: str | None = None) -> bool:
+        return True
+
+    def bring_app_to_front(self, package: str) -> bool:
+        self._fg = package
+        return True
+
+    def take_screenshot(self, remote_path: str) -> bool:
+        return True
+
+    def notify_toast(self, message: str) -> None:
+        return None
+
+
+def _make_probe_png(
+    w: int = 240,
+    h: int = 480,
+    *,
+    light_theme: bool = False,
+    orange_range: tuple[float, float] | None = None,
+    link_box_range: tuple[float, float] | None = None,
+    gray_pill_range: tuple[float, float] | None = None,
+    gray_split_gap: bool = False,
+    blue_btn_range: tuple[float, float] | None = None,
+    gray_pair_range: tuple[float, float] | None = None,
+) -> bytes:
+    """Build a compact RGB PNG matching Chrome WebView layout geometry for tests."""
+    bg = bytes((255, 255, 255) if light_theme else (10, 12, 16))
+    rows = [bytearray(bg * w) for _ in range(h)]
+
+    def _fill(y0f: float, y1f: float, x0f: float, x1f: float, rgb: tuple[int, int, int]) -> None:
+        y0, y1 = max(0, int(h * y0f)), min(h, int(h * y1f))
+        x0, x1 = max(0, int(w * x0f)), min(w, int(w * x1f))
+        patch = bytes(rgb) * (x1 - x0)
+        for y in range(y0, y1):
+            rows[y][x0 * 3 : x1 * 3] = patch
+
+    if light_theme and (orange_range or gray_pill_range):
+        _fill(0.12, 0.25, 0.0, 1.0, (129, 131, 130))
+        _fill(0.35, 0.99, 0.0, 1.0, (255, 255, 255))
+
+    if link_box_range is not None:
+        if light_theme:
+            _fill(max(0.46, link_box_range[0] - 0.06), min(0.67, link_box_range[1] + 0.02), 0.08, 0.92, (246, 248, 249))
+            _fill(link_box_range[0], link_box_range[1], 0.10, 0.90, (255, 255, 255))
+        else:
+            _fill(link_box_range[0], link_box_range[1], 0.10, 0.90, (17, 18, 24))
+    if orange_range is not None:
+        _fill(orange_range[0], orange_range[1], 0.10, 0.90, (235, 95, 20))
+    if gray_pill_range is not None:
+        pill_rgb = (226, 232, 238) if light_theme else (29, 34, 42)
+        gap_rgb = (255, 255, 255) if light_theme else (14, 18, 21)
+        _fill(gray_pill_range[0], gray_pill_range[1], 0.10, 0.90, pill_rgb)
+        if gray_split_gap:
+            _fill(gray_pill_range[0], gray_pill_range[1], 0.475, 0.515, gap_rgb)
+    if blue_btn_range is not None:
+        _fill(blue_btn_range[0], blue_btn_range[1], 0.045, 0.505, (69, 100, 255))
+    if gray_pair_range is not None:
+        _fill(gray_pair_range[0], gray_pair_range[1], 0.045, 0.48, (237, 242, 244))
+        _fill(gray_pair_range[0], gray_pair_range[1], 0.52, 0.955, (237, 242, 244))
+
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw))
+        + _chunk(b"IEND", b"")
+    )
+
+
+class TestEngineAndStorage(unittest.TestCase):
+    def test_demo_engine_hybrid_and_ui_modes_and_persistence(self) -> None:
+        for mode in ("hybrid", "ui"):
+            with tempfile.TemporaryDirectory() as tmp:
+                storage = Storage(Path(tmp))
+                cfg = EngineConfig(
+                    click_mode=mode,
+                    action_delay_min=0.01,
+                    action_delay_max=0.02,
+                    next_task_delay_sec=0.01,
+                    toast_enabled=False,
+                    human_jitter=False,
+                )
+                cfg.set_tap_point_pixels("start_btn", 360, 1456, 720, 1610)
+                storage.save_config(cfg)
+                loaded_cfg = storage.load_config()
+                self.assertEqual(loaded_cfg.ref_url, "https://pr.social/?ref=d41cd0a3")
+                self.assertEqual(loaded_cfg.click_mode, mode)
+                self.assertEqual(loaded_cfg.resolve_tap_point("start_btn", 720, 1610), (360, 1456))
+
+                state = EngineState()
+                engine = AutoTaskEngine(
+                    bridge=DemoBridge(),
+                    config=loaded_cfg,
+                    state=state,
+                    storage=storage,
+                    sleep_fn=lambda _: None,
+                )
+                self.assertTrue(engine.check_bridge())
+                ok = engine.run_single_cycle()
+                self.assertTrue(ok)
+                self.assertEqual(state.session_done, 1)
+                self.assertEqual(state.ok_tasks, 1)
+                self.assertEqual(state.ok_rate, 100)
+
+                # Second cycle starts directly on the next task's modal ("Bắt đầu · $0.0021")
+                ok2 = engine.run_single_cycle()
+                self.assertTrue(ok2)
+                self.assertEqual(state.session_done, 2)
+                self.assertEqual(state.ok_tasks, 2)
+                self.assertEqual(state.ok_rate, 100)
+
+                # Verify persisted history reloads accurately
+                state2 = EngineState()
+                storage.populate_state_stats(state2)
+                self.assertEqual(state2.total_tasks, 2)
+                self.assertEqual(state2.ok_tasks, 2)
+
+    def test_pure_coords_mode_taps_exact_720x1610_points(self) -> None:
+        bridge = _RecordingCoordsBridge()
+        cfg = EngineConfig(
+            click_mode="coords",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            next_task_delay_sec=0.01,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        state = EngineState()
+        engine = AutoTaskEngine(
+            bridge=bridge,
+            config=cfg,
+            state=state,
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(engine.check_bridge())
+        # Cycle 1: task_card -> start_btn -> link_btn -> ig_follow -> verify_btn -> next_btn
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(
+            bridge.taps,
+            [(360, 800), (360, 1455), (260, 985), (131, 665), (360, 1368), (360, 1344)],
+        )
+        # Cycle 2 (in modal chain): skips task_card -> starts directly at start_btn
+        bridge.taps.clear()
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(bridge.dump_calls, [])
+        self.assertEqual(
+            bridge.taps,
+            [(360, 1455), (260, 985), (131, 665), (360, 1368), (360, 1344)],
+        )
+
+    def test_hybrid_falls_back_to_ig_follow_coord_when_ui_missing(self) -> None:
+        bridge = _RecordingCoordsBridge(allow_ig_ui=True)
+        cfg = EngineConfig(
+            click_mode="hybrid",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            next_task_delay_sec=0.01,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        state = EngineState()
+        engine = AutoTaskEngine(
+            bridge=bridge,
+            config=cfg,
+            state=state,
+            sleep_fn=lambda _: None,
+        )
+        engine.check_bridge()
+        # Simulate already in modal chain from previous "Nhiệm vụ tiếp theo"
+        engine._in_modal_chain = True
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(
+            bridge.dump_calls[:2],
+            [(True, 4.5), (True, 4.5)],
+        )
+        self.assertEqual(
+            bridge.taps,
+            [(360, 1455), (260, 985), (131, 665), (360, 1368), (360, 1344)],
+        )
+
+    def test_hybrid_opaque_chrome_webview_clicks_next_and_chains_cycle_2(self) -> None:
+        class _OpaqueChromeBridge(_RecordingCoordsBridge):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ig_followed = False
+                self.chrome_dumps = 0
+                self.ig_dumps = 0
+
+            def dump_ui(self):
+                if self._fg == "com.instagram.android":
+                    self.ig_dumps += 1
+                    btn = "Đang theo dõi" if self.ig_followed else "Theo dõi"
+                    return parse_ui_xml(
+                        f"""<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.instagram.android" bounds="[0,0][720,1610]">
+    <node text="637" bounds="[500,220][580,250]" />
+    <node text="đang theo dõi" bounds="[480,255][620,285]" />
+    <node clickable="true" text="{btn}" bounds="[24,634][239,697]" />
+  </node>
+</hierarchy>"""
+                    )
+                # Chrome exposes only url_bar (empty WebView)
+                self.chrome_dumps += 1
+                return parse_ui_xml(
+                    """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][720,1610]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/tasks" bounds="[80,60][600,120]" />
+    <node class="android.webkit.WebView" bounds="[0,130][720,1520]" />
+  </node>
+</hierarchy>"""
+                )
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                if self._fg == "com.instagram.android":
+                    self.ig_followed = True
+                return super().tap(x, y, jitter=jitter)
+
+            def bring_app_to_front(self, package: str) -> bool:
+                if "chrome" in package:
+                    self.ig_followed = False
+                return super().bring_app_to_front(package)
+
+        bridge = _OpaqueChromeBridge()
+        cfg = EngineConfig(
+            click_mode="hybrid",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            next_task_delay_sec=0.01,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        state = EngineState()
+        engine = AutoTaskEngine(
+            bridge=bridge,
+            config=cfg,
+            state=state,
+            sleep_fn=lambda _: None,
+        )
+        engine.check_bridge()
+        # Cycle 1: task_card -> start_btn -> link_btn -> IG Theo dõi -> verify_btn -> next_btn
+        self.assertTrue(engine.run_single_cycle())
+        self.assertTrue(engine._in_modal_chain)
+        self.assertEqual(
+            bridge.taps,
+            [(360, 800), (360, 1455), (260, 985), (131, 665), (360, 1368), (360, 1344)],
+        )
+        # Cycle 2: must start directly at start_btn, with 0 Chrome UI dumps & 1 IG UI dump
+        bridge.taps.clear()
+        bridge.chrome_dumps = 0
+        bridge.ig_dumps = 0
+        self.assertTrue(engine.run_single_cycle())
+        self.assertTrue(engine._in_modal_chain)
+        self.assertEqual(bridge.chrome_dumps, 0)
+        self.assertEqual(bridge.ig_dumps, 1)
+        self.assertEqual(
+            bridge.taps,
+            [(360, 1455), (260, 985), (131, 665), (360, 1368), (360, 1344)],
+        )
+
+    def test_hybrid_retries_start_and_caps_wait_at_5s(self) -> None:
+        modal_start_png = _make_probe_png(orange_range=(0.88, 0.94))
+        modal_action_png = _make_probe_png(
+            orange_range=(0.81, 0.86), link_box_range=(0.58, 0.645)
+        )
+
+        class _DelayedStartBridge(_RecordingCoordsBridge):
+            def __init__(self) -> None:
+                super().__init__()
+                self.start_taps = 0
+                self.started = False
+                self.pre_ig_slept: list[float] = []
+
+            def capture_screen_png(self) -> bytes:
+                return modal_action_png if self.started else modal_start_png
+
+            def dump_ui(self):
+                if self._fg == "com.instagram.android":
+                    return parse_ui_xml(
+                        """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.instagram.android" bounds="[0,0][720,1610]">
+    <node clickable="true" text="Theo dõi" bounds="[24,634][239,697]" />
+  </node>
+</hierarchy>"""
+                    )
+                return None
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                if abs(x - 360) <= 20 and abs(y - 1455) <= 20:
+                    self.start_taps += 1
+                    # First tap misses while modal is still loading; second tap succeeds
+                    if self.start_taps >= 2:
+                        self.started = True
+                elif self.started and abs(x - 260) <= 30 and abs(y - 985) <= 30:
+                    self._fg = "com.instagram.android"
+                return True
+
+        bridge = _DelayedStartBridge()
+        reached_ig = False
+
+        def _track_sleep(sec: float) -> None:
+            nonlocal reached_ig
+            if bridge._fg == "com.instagram.android":
+                reached_ig = True
+            if not reached_ig:
+                bridge.pre_ig_slept.append(sec)
+
+        cfg = EngineConfig(
+            click_mode="hybrid",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        state = EngineState()
+        engine = AutoTaskEngine(
+            bridge=bridge,
+            config=cfg,
+            state=state,
+            sleep_fn=_track_sleep,
+        )
+        engine.check_bridge()
+        engine._chrome_opaque = True
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(bridge.start_taps, 2)
+        self.assertLessEqual(sum(bridge.pre_ig_slept), 5.0)
+
+    def test_hybrid_modal_chain_waits_for_countdown_then_starts(self) -> None:
+        countdown_png = _make_probe_png(gray_pill_range=(0.88, 0.935))
+        action_png = _make_probe_png(
+            orange_range=(0.81, 0.86), link_box_range=(0.58, 0.645)
+        )
+
+        class _CountdownChainBridge(_RecordingCoordsBridge):
+            def __init__(self) -> None:
+                super().__init__()
+                self.start_taps = 0
+                self.started = False
+                self.pre_start_slept: list[float] = []
+
+            def capture_screen_png(self) -> bytes:
+                return action_png if self.started else countdown_png
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                if abs(x - 360) <= 20 and abs(y - 1455) <= 20:
+                    self.start_taps += 1
+                    self.started = True
+                return super().tap(x, y, jitter=jitter)
+
+        bridge = _CountdownChainBridge()
+
+        def _track_pre_start(sec: float) -> None:
+            if bridge.start_taps == 0:
+                bridge.pre_start_slept.append(sec)
+
+        cfg = EngineConfig(
+            click_mode="hybrid",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        engine = AutoTaskEngine(
+            bridge=bridge,
+            config=cfg,
+            state=EngineState(),
+            sleep_fn=_track_pre_start,
+        )
+        engine.check_bridge()
+        engine._chrome_opaque = True
+        engine._in_modal_chain = True
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(bridge.start_taps, 1)
+        self.assertGreaterEqual(sum(bridge.pre_start_slept), 4.0)
+
+    def test_hybrid_modal_action_never_taps_start_btn(self) -> None:
+        action_png = _make_probe_png(
+            w=360,
+            h=1610,
+            orange_range=(0.81, 0.86),
+            link_box_range=(0.58, 0.645),
+        )
+
+        class _AlreadyStartedBridge(_RecordingCoordsBridge):
+            def __init__(self) -> None:
+                super().__init__()
+                self.link_taps = 0
+
+            def capture_screen_png(self) -> bytes:
+                return action_png
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                # Simulate first link tap missing; retry inside _wait_for_social_app opens IG
+                if abs(x - 260) <= 20 and abs(y - 985) <= 20:
+                    self.link_taps += 1
+                    if self.link_taps >= 2:
+                        self._fg = "com.instagram.android"
+                return True
+
+        bridge = _AlreadyStartedBridge()
+        cfg = EngineConfig(
+            click_mode="hybrid",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        engine = AutoTaskEngine(
+            bridge=bridge,
+            config=cfg,
+            state=EngineState(),
+            sleep_fn=lambda _: None,
+        )
+        engine.check_bridge()
+        self.assertTrue(engine.run_single_cycle())
+        start_btn_taps = [
+            pt for pt in bridge.taps if abs(pt[0] - 360) <= 20 and abs(pt[1] - 1455) <= 20
+        ]
+        self.assertEqual(start_btn_taps, [])
+        self.assertGreaterEqual(bridge.link_taps, 2)
+
+    def test_hybrid_does_not_reload_chrome_when_initial_dump_returns_none(self) -> None:
+        class _NullChromeDumpBridge(_RecordingCoordsBridge):
+            def __init__(self) -> None:
+                super().__init__(allow_ig_ui=True)
+                self.open_url_calls: list[str] = []
+
+            def open_url(self, url: str, package: str | None = None) -> bool:
+                self.open_url_calls.append(url)
+                return True
+
+        bridge = _NullChromeDumpBridge()
+        cfg = EngineConfig(
+            click_mode="hybrid",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        state = EngineState()
+        engine = AutoTaskEngine(
+            bridge=bridge,
+            config=cfg,
+            state=state,
+            sleep_fn=lambda _: None,
+        )
+        engine.check_bridge()
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(bridge.open_url_calls, [])
+        self.assertTrue(engine._chrome_opaque)
+        self.assertEqual(
+            bridge.taps,
+            [(360, 800), (360, 1455), (260, 985), (131, 665), (360, 1368), (360, 1344)],
+        )
+
+    def test_login_captcha_pauses_cleanly(self) -> None:
+        state = EngineState()
+        cfg = EngineConfig(toast_enabled=False)
+        engine = AutoTaskEngine(
+            bridge=_CaptchaBridge(),
+            config=cfg,
+            state=state,
+            sleep_fn=lambda _: None,
+        )
+        ok = engine.run_single_cycle()
+        self.assertFalse(ok)
+        self.assertEqual(state.status, EngineStatus.WAITING_LOGIN)
+
+
+class TestModalProbe(unittest.TestCase):
+    def test_classifies_modal_layouts_and_rejects_split_dialog(self) -> None:
+        task_list_png = _make_probe_png()
+        countdown_png = _make_probe_png(gray_pill_range=(0.88, 0.935))
+        start_png = _make_probe_png(orange_range=(0.88, 0.94))
+        action_png = _make_probe_png(
+            w=240,
+            h=1000,
+            orange_range=(0.81, 0.86),
+            link_box_range=(0.58, 0.645),
+        )
+        split_popup_png = _make_probe_png(
+            gray_pill_range=(0.88, 0.935),
+            gray_split_gap=True,
+        )
+
+        decoded = parse_png_rgb(action_png)
+        self.assertIsNotNone(decoded)
+        self.assertEqual(probe_modal_layout(task_list_png), ("TASK_LIST", None))
+        self.assertEqual(probe_modal_layout(countdown_png), ("MODAL_COUNTDOWN", None))
+        self.assertEqual(probe_modal_layout(start_png), ("MODAL_START", None))
+        layout, link_cy = probe_modal_layout(action_png)
+        self.assertEqual(layout, "MODAL_ACTION")
+        self.assertIsNotNone(link_cy)
+        assert link_cy is not None
+        self.assertGreaterEqual(link_cy, 600)
+        self.assertLessEqual(link_cy, 625)
+        self.assertEqual(probe_modal_layout(split_popup_png), ("UNKNOWN", None))
+
+
+class TestBridgeAndUpdater(unittest.TestCase):
+    def test_su_candidates_prefer_vendor_bin_before_termux_wrapper(self) -> None:
+        bridge = AndroidShellBridge("su")
+        termux_su = "/data/data/com.termux/files/usr/bin/su"
+        vendor_su = "/vendor/bin/su"
+        with (
+            mock.patch("autotask.bridge.os.path.isfile", side_effect=lambda p: p == vendor_su),
+            mock.patch("autotask.bridge.os.access", side_effect=lambda p, _m: p == vendor_su),
+            mock.patch("autotask.bridge.shutil.which", return_value=termux_su),
+        ):
+            cands = bridge._candidate_binaries("su")
+        self.assertEqual(cands, [vendor_su, termux_su])
+
+    def test_su_check_connection_falls_through_to_vendor_bin(self) -> None:
+        bridge = AndroidShellBridge("su")
+        termux_su = "/data/data/com.termux/files/usr/bin/su"
+        sbin_su = "/sbin/su"
+        vendor_su = "/vendor/bin/su"
+
+        def _fake_exec(_backend: str, bin_path: str, _cmd: str, timeout: float = 8.0) -> CommandResult:
+            if bin_path == vendor_su:
+                return CommandResult(
+                    0,
+                    "uid=0(root) gid=0(root) context=u:r:shell:s0\nPhysical size: 720x1280\n",
+                    "",
+                )
+            return CommandResult(1, "", "No su program found on this device.")
+
+        with (
+            mock.patch(
+                "autotask.bridge.os.path.isfile",
+                side_effect=lambda p: p in (sbin_su, vendor_su),
+            ),
+            mock.patch(
+                "autotask.bridge.os.access",
+                side_effect=lambda p, _m: p in (sbin_su, vendor_su),
+            ),
+            mock.patch("autotask.bridge.shutil.which", return_value=termux_su),
+            mock.patch.object(bridge, "_exec_with_backend", side_effect=_fake_exec),
+        ):
+            status = bridge.check_connection()
+
+        self.assertTrue(status.connected)
+        self.assertEqual(status.backend, "su")
+        self.assertEqual(status.screen_width, 720)
+        self.assertEqual(status.screen_height, 1280)
+        self.assertEqual(bridge._resolved_bin, vendor_su)
+
+    def test_update_from_git_handles_non_repo_and_pull(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ok, msg = app_main.update_from_git(Path(tmp))
+            self.assertFalse(ok)
+            self.assertIn("Git", msg)
+
+            (Path(tmp) / ".git").mkdir()
+            with mock.patch("main.subprocess.run") as mock_run:
+                mock_run.return_value = mock.Mock(
+                    returncode=0, stdout="Already up to date.\n", stderr=""
+                )
+                ok2, msg2 = app_main.update_from_git(Path(tmp))
+            self.assertTrue(ok2)
+            self.assertIn("Already up to date.", msg2)
+
+
+class TestChromeOnlyAndUmo16x9(unittest.TestCase):
+    def test_16_9_auto_tap_points_and_social_target_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Storage(Path(tmp))
+            cfg = EngineConfig(social_target="chrome")
+            storage.save_config(cfg)
+            loaded = storage.load_config()
+            self.assertEqual(loaded.social_target, "chrome")
+            # Untouched 9:20 defaults automatically map to 720x1280 16:9 UMO points
+            self.assertEqual(loaded.resolve_tap_point("task_card", 720, 1280), (360, 772))
+            self.assertEqual(loaded.resolve_tap_point("start_btn", 720, 1280), (360, 1203))
+            self.assertEqual(loaded.resolve_tap_point("link_btn", 720, 1280), (260, 748))
+            self.assertEqual(loaded.resolve_tap_point("ig_follow", 720, 1280), (198, 1024))
+            self.assertEqual(loaded.resolve_tap_point("verify_btn", 720, 1280), (360, 1115))
+            self.assertEqual(loaded.resolve_tap_point("next_btn", 720, 1280), (360, 1091))
+            # 720x1610 remains untouched
+            self.assertEqual(loaded.resolve_tap_point("start_btn", 720, 1610), (360, 1455))
+            # Explicit custom override stays honored on 720x1280
+            loaded.set_tap_point_pixels("start_btn", 355, 1190, 720, 1280)
+            self.assertEqual(loaded.resolve_tap_point("start_btn", 720, 1280), (355, 1190))
+
+    def test_light_theme_16_9_modal_and_ig_web_probes(self) -> None:
+        light_start = _make_probe_png(w=240, h=426, light_theme=True, orange_range=(0.902, 0.978))
+        light_countdown = _make_probe_png(w=240, h=426, light_theme=True, gray_pill_range=(0.902, 0.978))
+        light_action = _make_probe_png(
+            w=240, h=426, light_theme=True, orange_range=(0.833, 0.909), link_box_range=(0.552, 0.617)
+        )
+        light_next = _make_probe_png(w=240, h=426, light_theme=True, orange_range=(0.814, 0.890))
+        ig_follow_png = _make_probe_png(w=240, h=426, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_following_png = _make_probe_png(w=240, h=426, light_theme=True, gray_pair_range=(0.66, 0.71))
+
+        self.assertEqual(probe_modal_layout(light_start), ("MODAL_START", None))
+        self.assertEqual(probe_modal_layout(light_countdown), ("MODAL_COUNTDOWN", None))
+        layout_act, link_cy = probe_modal_layout(light_action)
+        self.assertEqual(layout_act, "MODAL_ACTION")
+        self.assertIsNotNone(link_cy)
+        assert link_cy is not None
+        self.assertGreaterEqual(link_cy, 240)
+        self.assertLessEqual(link_cy, 260)
+        self.assertEqual(probe_modal_layout(light_next), ("MODAL_ACTION", None))
+
+        status_follow, pt = probe_ig_web_screen(ig_follow_png)
+        self.assertEqual(status_follow, "FOLLOW_BTN")
+        self.assertIsNotNone(pt)
+        assert pt is not None
+        self.assertGreaterEqual(pt[1], 280)
+        self.assertLessEqual(pt[1], 305)
+        self.assertEqual(probe_ig_web_screen(ig_following_png), ("ALREADY_FOLLOWING", None))
+
+    def test_chrome_only_full_cycle_on_720x1280_stays_in_chrome(self) -> None:
+        list_png = _make_probe_png(w=225, h=400, light_theme=True)
+        start_png = _make_probe_png(w=225, h=400, light_theme=True, orange_range=(0.902, 0.978))
+        action_png = _make_probe_png(
+            w=225, h=400, light_theme=True, orange_range=(0.833, 0.909), link_box_range=(0.552, 0.617)
+        )
+        next_png = _make_probe_png(w=225, h=400, light_theme=True, orange_range=(0.814, 0.890))
+        ig_follow_png = _make_probe_png(w=225, h=400, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_done_png = _make_probe_png(w=225, h=400, light_theme=True, gray_pair_range=(0.66, 0.71))
+
+        class _ChromeOnlyUmoBridge:
+            backend_name = "su"
+
+            def __init__(self) -> None:
+                self.screen = "list"  # list -> start -> action -> ig_follow -> ig_done -> next
+                self.taps: list[tuple[int, int]] = []
+                self.backs = 0
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK (uid=0(root), 720x1280)", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return parse_ui_xml(
+                    """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][720,1280]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/tasks" bounds="[80,40][500,90]" />
+    <node class="android.webkit.WebView" bounds="[0,100][720,1280]" />
+  </node>
+</hierarchy>"""
+                )
+
+            def capture_screen_png(self) -> bytes:
+                return {
+                    "list": list_png,
+                    "start": start_png,
+                    "action": action_png,
+                    "ig_follow": ig_follow_png,
+                    "ig_done": ig_done_png,
+                    "next": next_png,
+                }[self.screen]
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                if self.screen == "list" and abs(x - 360) <= 20 and abs(y - 772) <= 20:
+                    self.screen = "start"
+                elif self.screen == "start" and abs(x - 360) <= 20 and abs(y - 1203) <= 20:
+                    self.screen = "action"
+                elif self.screen == "action" and abs(x - 260) <= 20 and abs(y - 748) <= 25:
+                    self.screen = "ig_follow"
+                elif self.screen == "ig_follow" and abs(y - 876) <= 30:
+                    self.screen = "ig_done"
+                elif self.screen == "action" and abs(x - 360) <= 20 and abs(y - 1115) <= 20:
+                    self.screen = "next"
+                elif self.screen == "next" and abs(x - 360) <= 20 and abs(y - 1091) <= 20:
+                    self.screen = "start"
+                return True
+
+            def press_back(self) -> bool:
+                self.backs += 1
+                if self.screen in ("ig_follow", "ig_done"):
+                    self.screen = "action"
+                return True
+
+            def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> bool:
+                return True
+
+            def open_url(self, url: str, package: str | None = None) -> bool:
+                return True
+
+            def bring_app_to_front(self, package: str) -> bool:
+                return True
+
+            def take_screenshot(self, remote_path: str) -> bool:
+                return True
+
+            def notify_toast(self, message: str) -> None:
+                return None
+
+        bridge = _ChromeOnlyUmoBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        state = EngineState()
+        engine = AutoTaskEngine(bridge=bridge, config=cfg, state=state, sleep_fn=lambda _: None)
+        self.assertTrue(engine.check_bridge())
+        # Cycle 1: list -> start -> link -> ig web blue follow -> Back -> verify -> next
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(bridge.backs, 1)
+        self.assertTrue(engine._in_modal_chain)
+        self.assertEqual(bridge.screen, "start")
+        # Verify dynamic IG button tap happened around y=876 (0.685*1280) and verify/next hit 1115/1091
+        self.assertEqual(bridge.taps[0], (360, 772))
+        self.assertEqual(bridge.taps[1], (360, 1203))
+        self.assertEqual(bridge.taps[2][0], 260)
+        self.assertAlmostEqual(bridge.taps[2][1], 748, delta=6)
+        self.assertAlmostEqual(bridge.taps[3][0], 198, delta=8)
+        self.assertAlmostEqual(bridge.taps[3][1], 876, delta=12)
+        self.assertEqual(bridge.taps[4], (360, 1115))
+        self.assertEqual(bridge.taps[5], (360, 1091))
+
+
+if __name__ == "__main__":
+    unittest.main()

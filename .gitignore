@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+*.tmp
+*.log
+.DS_Store
+config.json
+history.json
+.config/
