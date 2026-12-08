@@ -15,6 +15,7 @@ from .modal_probe import (
     probe_ig_chip_unselected,
     probe_ig_task_count,
     probe_ig_web_screen,
+    probe_modal_is_like_task,
     probe_modal_layout,
     read_png_dimensions,
 )
@@ -66,7 +67,9 @@ class AutoTaskEngine:
         self._in_modal_chain = False
         self._chrome_opaque = False
         self._skipped_no_slots = False
+        self._skipped_like = False
         self._pending_task_quota_pause = False
+        self._waiting_reason = ""
         self._wait_polls = 0
         self._last_tap_desc = ""
         self._last_probe_detail = ""
@@ -158,7 +161,9 @@ class AutoTaskEngine:
         self._in_modal_chain = False
         self._chrome_opaque = False
         self._skipped_no_slots = False
+        self._skipped_like = False
         self._pending_task_quota_pause = False
+        self._waiting_reason = ""
         self._wait_polls = 0
         self._last_tap_desc = ""
         self._last_probe_detail = ""
@@ -294,21 +299,45 @@ class AutoTaskEngine:
         self._log_resume_if_waiting(ig_count)
         return False
 
+    def _is_like_modal_png(self, png_bytes: bytes | None) -> bool:
+        return bool(png_bytes and probe_modal_is_like_task(png_bytes))
+
+    def _dismiss_like_modal(
+        self,
+        reason: str = "Phát hiện nhiệm vụ Lượt thích — bỏ qua, tuyệt đối không làm!",
+    ) -> None:
+        self._log("WARN", reason)
+        self.bridge.press_back()
+        self._wait(0.7)
+        self._in_modal_chain = False
+        self._consecutive_failures = 0
+
+    def _enter_like_waiting_pause(self) -> None:
+        msg = "Thẻ đầu là nhiệm vụ Lượt thích (không làm) — tạm ngừng chờ nhiệm vụ Theo dõi mới..."
+        if self.state.status != EngineStatus.WAITING_TASKS or self._waiting_reason != "like":
+            self._log("WARN", msg, toast=True)
+        self._waiting_reason = "like"
+        self._in_modal_chain = False
+        self._consecutive_failures = 0
+        self._set_status(EngineStatus.WAITING_TASKS, msg)
+
     def _enter_waiting_tasks(self, count: int) -> None:
         limit = self.config.min_remaining_tasks
         msg = f"IG còn {count} nhiệm vụ (<= {limit}) — tạm ngừng chờ > {limit}..."
-        if self.state.status != EngineStatus.WAITING_TASKS:
+        if self.state.status != EngineStatus.WAITING_TASKS or self._waiting_reason != "quota":
             self._log("WARN", msg, toast=True)
+        self._waiting_reason = "quota"
         self._set_status(EngineStatus.WAITING_TASKS, msg)
 
     def _log_resume_if_waiting(self, count: int) -> None:
-        if self.state.status == EngineStatus.WAITING_TASKS:
+        if self.state.status == EngineStatus.WAITING_TASKS and self._waiting_reason == "quota":
             limit = self.config.min_remaining_tasks
             self._log(
                 "OK",
                 f"IG đã lên {count} nhiệm vụ (> {limit}) -> tiếp tục làm tiếp!",
                 toast=True,
             )
+            self._waiting_reason = ""
             self._wait_polls = 0
             self._set_status(
                 EngineStatus.RUNNING,
@@ -355,6 +384,7 @@ class AutoTaskEngine:
         return not installed
 
     def _tap_detected_link(self, link_cy: int | None) -> None:
+        self._waiting_reason = ""
         if (
             link_cy is not None
             and int(0.55 * self._screen_h) <= link_cy <= int(0.66 * self._screen_h)
@@ -612,11 +642,17 @@ class AutoTaskEngine:
         """Start an open pr.social modal using XML button bounds when known, then tap link."""
         has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
         if has_cap:
-            layout, param = self._probe_chrome_layout()
+            pre_png = self._capture_chrome_png()
+            if self._is_like_modal_png(pre_png):
+                self._dismiss_like_modal()
+                return "SKIPPED_LIKE"
+            layout, param = self._probe_modal_from_png(pre_png) if pre_png else ("UNKNOWN", None)
             if layout == "MODAL_NO_SLOTS":
                 lay2, p2 = self._skip_consecutive_no_slots(param)
                 if lay2 == "STOPPED":
                     return "STOPPED"
+                if lay2 == "MODAL_LIKE":
+                    return "SKIPPED_LIKE"
                 if lay2 == "MODAL_ACTION":
                     self._tap_detected_link(p2)
                     return "LINK_TAPPED"
@@ -636,7 +672,11 @@ class AutoTaskEngine:
             if self._wait(1.2):
                 return "STOPPED"
             if has_cap:
-                layout, param = self._probe_chrome_layout()
+                post_png = self._capture_chrome_png()
+                if self._is_like_modal_png(post_png):
+                    self._dismiss_like_modal()
+                    return "SKIPPED_LIKE"
+                layout, param = self._probe_modal_from_png(post_png) if post_png else ("UNKNOWN", None)
                 if layout == "MODAL_ACTION":
                     self._tap_detected_link(param)
                     return "LINK_TAPPED"
@@ -644,6 +684,8 @@ class AutoTaskEngine:
                     lay2, p2 = self._skip_consecutive_no_slots(param)
                     if lay2 == "STOPPED":
                         return "STOPPED"
+                    if lay2 == "MODAL_LIKE":
+                        return "SKIPPED_LIKE"
                     if lay2 == "MODAL_ACTION":
                         self._tap_detected_link(p2)
                         return "LINK_TAPPED"
@@ -655,6 +697,9 @@ class AutoTaskEngine:
             root2 = self._dump_ui(fast=True, timeout=2.5)
             if root2 is not None:
                 cur2 = analyze_pr_social_screen(root2, self._enabled_platforms())
+                if cur2.current_task is not None and cur2.current_task.action == TaskAction.LIKE:
+                    self._dismiss_like_modal()
+                    return "SKIPPED_LIKE"
                 if cur2.profile_link_node is not None:
                     self._tap_profile_link(cur2.profile_link_node)
                     return "LINK_TAPPED"
@@ -664,12 +709,17 @@ class AutoTaskEngine:
         return self._start_modal_and_open_link()
 
     def _retry_pr_social_modal_start(self, layout: str) -> str:
-        """Retry opening/starting a pr.social modal safely. Returns STOPPED|LINK_TAPPED|STARTED|SKIP."""
+        """Retry opening/starting a pr.social modal safely. Returns STOPPED|LINK_TAPPED|STARTED|SKIP|SKIPPED_LIKE."""
+        has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
         if layout == "MODAL_COUNTDOWN":
             self._log("INFO", "Nút Bắt đầu đang đếm ngược -> chờ rồi bấm lại")
             if self._wait(2.0):
                 return "STOPPED"
-            layout2, link_cy2 = self._probe_chrome_layout()
+            png2 = self._capture_chrome_png() if has_cap else None
+            if self._is_like_modal_png(png2):
+                self._dismiss_like_modal()
+                return "SKIPPED_LIKE"
+            layout2, link_cy2 = self._probe_modal_from_png(png2) if png2 else ("UNKNOWN", None)
             if layout2 == "MODAL_ACTION":
                 self._tap_detected_link(link_cy2)
                 return "LINK_TAPPED"
@@ -678,12 +728,20 @@ class AutoTaskEngine:
             self._tap_point("start_btn", "Bấm lại Bắt đầu")
             return "STOPPED" if self._wait(1.2) else "STARTED"
         if layout == "MODAL_START":
+            if has_cap and self._is_like_modal_png(self._capture_chrome_png()):
+                self._dismiss_like_modal()
+                return "SKIPPED_LIKE"
             self._tap_point("start_btn", "Thử bấm lại Bắt đầu")
             return "STOPPED" if self._wait(1.2) else "STARTED"
         if layout == "TASK_LIST":
             self._tap_point("task_card", "Bấm lại thẻ nhiệm vụ đầu")
             if self._wait(0.85):
                 return "STOPPED"
+            png_card = self._capture_chrome_png() if has_cap else None
+            if self._is_like_modal_png(png_card):
+                self._dismiss_like_modal()
+                self._enter_like_waiting_pause()
+                return "SKIPPED_LIKE"
             self._tap_point("start_btn", "Bấm Bắt đầu")
             return "STOPPED" if self._wait(1.2) else "STARTED"
         return "SKIP"
@@ -698,6 +756,7 @@ class AutoTaskEngine:
         max_polls = 14
         retried_modal = False
         self._skipped_no_slots = False
+        self._skipped_like = False
         for attempt in range(1, max_polls + 1):
             if time.monotonic() >= deadline or self._stop_event.is_set():
                 break
@@ -710,7 +769,12 @@ class AutoTaskEngine:
                 self._tap_point("link_btn", f"Bấm lại link mở {platform.display_name}")
             elif attempt == 3 and not retried_modal:
                 retried_modal = True
-                layout, link_cy = self._probe_chrome_layout()
+                png = self._capture_chrome_png() if callable(getattr(self.bridge, "capture_screen_png", None)) else None
+                if self._is_like_modal_png(png):
+                    self._dismiss_like_modal()
+                    self._skipped_like = True
+                    return False
+                layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
                 if layout == "MODAL_NO_SLOTS":
                     self._tap_no_slots_next(link_cy)
                     self._skipped_no_slots = True
@@ -718,6 +782,9 @@ class AutoTaskEngine:
                 if layout in ("MODAL_COUNTDOWN", "MODAL_START", "TASK_LIST") and allow_start_retry:
                     res = self._retry_pr_social_modal_start(layout)
                     if res == "STOPPED":
+                        return False
+                    if res == "SKIPPED_LIKE":
+                        self._skipped_like = True
                         return False
                     if res == "LINK_TAPPED":
                         deadline = max(deadline, time.monotonic() + 3.5)
@@ -765,24 +832,35 @@ class AutoTaskEngine:
     def _skip_consecutive_no_slots(self, initial_btn_cy: int | None = None) -> tuple[str, int | None]:
         """Advance through consecutive 'Đã hết chỗ' alerts up to 100 times."""
         param = initial_btn_cy
+        has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
         for _ in range(100):
             if not self._tap_no_slots_next(param):
                 return ("STOPPED", None)
-            layout, param = self._probe_chrome_layout()
+            if has_cap:
+                png = self._capture_chrome_png()
+                layout, param = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
+                if layout != "MODAL_NO_SLOTS" and self._is_like_modal_png(png):
+                    self._dismiss_like_modal()
+                    return ("MODAL_LIKE", None)
+            else:
+                layout, param = self._probe_chrome_layout()
             if layout != "MODAL_NO_SLOTS":
                 return (layout, param)
         return ("MODAL_NO_SLOTS", param)
 
     def _start_modal_and_open_link(self) -> str:
-        """Click Bắt đầu, safely handle countdown or 'Đã hết chỗ', then open social link.
+        """Click Bắt đầu, safely handle countdown, 'Đã hết chỗ', or Like modal, then open social link.
 
-        Returns 'LINK_TAPPED' | 'SKIPPED_NO_SLOTS' | 'STOPPED'.
+        Returns 'LINK_TAPPED' | 'SKIPPED_NO_SLOTS' | 'SKIPPED_LIKE' | 'STOPPED'.
         """
         has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
         for _ in range(6):
             if has_cap:
                 pre_png = self._capture_chrome_png()
                 if pre_png:
+                    if self._is_like_modal_png(pre_png):
+                        self._dismiss_like_modal()
+                        return "SKIPPED_LIKE"
                     pre_lay, pre_cy = self._probe_modal_from_png(pre_png)
                     if pre_lay == "MODAL_ACTION" and pre_cy is None and probe_ig_task_count(pre_png) is not None:
                         self._tap_point("next_btn", "Bấm Nhiệm vụ tiếp theo (màn duyệt)")
@@ -796,7 +874,11 @@ class AutoTaskEngine:
                 self._tap_point("link_btn", "Bấm link mở app")
                 return "LINK_TAPPED"
 
-            layout, param = self._probe_chrome_layout()
+            post_png = self._capture_chrome_png()
+            if self._is_like_modal_png(post_png):
+                self._dismiss_like_modal()
+                return "SKIPPED_LIKE"
+            layout, param = self._probe_modal_from_png(post_png) if post_png else ("UNKNOWN", None)
             if layout == "MODAL_ACTION":
                 self._tap_detected_link(param)
                 return "LINK_TAPPED"
@@ -804,6 +886,8 @@ class AutoTaskEngine:
                 layout2, param2 = self._skip_consecutive_no_slots(param)
                 if layout2 == "STOPPED":
                     return "STOPPED"
+                if layout2 == "MODAL_LIKE":
+                    return "SKIPPED_LIKE"
                 if layout2 == "MODAL_ACTION":
                     self._tap_detected_link(param2)
                     return "LINK_TAPPED"
@@ -841,6 +925,7 @@ class AutoTaskEngine:
         """Wait for social profile page (e.g. instagram.com) to load inside a Chrome tab."""
         self._cached_ig_web_probe = None
         self._skipped_no_slots = False
+        self._skipped_like = False
         self._last_probe_detail = ""
         deadline = time.monotonic() + min(12.0, self.config.load_timeout_sec)
         retried_modal = False
@@ -883,6 +968,11 @@ class AutoTaskEngine:
                     self._cached_ig_web_probe = (ig_status, ig_pt)
                     return True
 
+                if self._is_like_modal_png(png):
+                    self._dismiss_like_modal()
+                    self._skipped_like = True
+                    return False
+
                 layout, link_cy = self._probe_modal_from_png(png)
                 last_layout = layout
                 if layout == "MODAL_NO_SLOTS":
@@ -899,6 +989,9 @@ class AutoTaskEngine:
                     res = self._retry_pr_social_modal_start(layout)
                     if res == "STOPPED":
                         return False
+                    if res == "SKIPPED_LIKE":
+                        self._skipped_like = True
+                        return False
                     if res in ("LINK_TAPPED", "STARTED"):
                         deadline = max(deadline, time.monotonic() + 7.0)
                     if res == "STARTED":
@@ -909,6 +1002,10 @@ class AutoTaskEngine:
                             if ig2 in ("FOLLOW_BTN", "ALREADY_FOLLOWING"):
                                 self._cached_ig_web_probe = (ig2, pt2)
                                 return True
+                            if self._is_like_modal_png(png2):
+                                self._dismiss_like_modal()
+                                self._skipped_like = True
+                                return False
                             lay2, cy2 = self._probe_modal_from_png(png2)
                             last_layout = lay2
                             if lay2 == "MODAL_NO_SLOTS":
@@ -996,6 +1093,8 @@ class AutoTaskEngine:
 
     def _perform_chrome_social_action(self, task: TaskItem) -> tuple[bool, str]:
         """Follow / act on the social profile loaded inside Chrome."""
+        if task.action == TaskAction.LIKE:
+            return (False, "Bỏ qua nhiệm vụ Lượt thích (không làm)")
         plat_name = task.platform.display_name
         self._set_status(EngineStatus.RUNNING, f"{plat_name} (Chrome): kiểm tra nút theo dõi...")
 
@@ -1298,10 +1397,15 @@ class AutoTaskEngine:
                 ig_count = self._update_ig_remaining_from_png(png)
                 if self._pause_if_below_quota(layout, ig_count):
                     return False
+                if self._is_like_modal_png(png):
+                    self._dismiss_like_modal()
+                    return True
                 if layout == "MODAL_NO_SLOTS":
                     layout, link_cy = self._skip_consecutive_no_slots(link_cy)
                     if layout == "STOPPED":
                         return False
+                    if layout == "MODAL_LIKE":
+                        return True
                 if layout == "MODAL_ACTION" and link_cy is None and ig_count is not None:
                     # On "Đang duyệt / Nhiệm vụ tiếp theo →" (5_next), avoid tapping 0.940 ("Mở Nhiệm vụ của tôi")
                     self._tap_point("next_btn", "Bấm Nhiệm vụ tiếp theo (màn duyệt)")
@@ -1312,10 +1416,15 @@ class AutoTaskEngine:
                     ig_count = self._update_ig_remaining_from_png(png)
                     if self._pause_if_below_quota(layout, ig_count):
                         return False
+                    if self._is_like_modal_png(png):
+                        self._dismiss_like_modal()
+                        return True
                     if layout == "MODAL_NO_SLOTS":
                         layout, link_cy = self._skip_consecutive_no_slots(link_cy)
                         if layout == "STOPPED":
                             return False
+                        if layout == "MODAL_LIKE":
+                            return True
                 if layout == "MODAL_ACTION":
                     # Already in "Đang làm" state: never tap start_btn onto "Liên kết không hoạt động"
                     self._tap_detected_link(link_cy)
@@ -1329,14 +1438,14 @@ class AutoTaskEngine:
                     res = self._start_modal_and_open_link()
                     if res == "STOPPED":
                         return False
-                    if res == "SKIPPED_NO_SLOTS":
+                    if res in ("SKIPPED_NO_SLOTS", "SKIPPED_LIKE"):
                         self._consecutive_failures = 0
                         return True
                 elif layout == "MODAL_START":
                     res = self._start_modal_and_open_link()
                     if res == "STOPPED":
                         return False
-                    if res == "SKIPPED_NO_SLOTS":
+                    if res in ("SKIPPED_NO_SLOTS", "SKIPPED_LIKE"):
                         self._consecutive_failures = 0
                         return True
                 else:
@@ -1345,6 +1454,9 @@ class AutoTaskEngine:
                         return False
                     res = self._start_modal_and_open_link()
                     if res == "STOPPED":
+                        return False
+                    if res == "SKIPPED_LIKE":
+                        self._enter_like_waiting_pause()
                         return False
                     if res == "SKIPPED_NO_SLOTS":
                         self._consecutive_failures = 0
@@ -1385,6 +1497,9 @@ class AutoTaskEngine:
                     res = self._start_xml_modal_and_open_link()
                     if res == "STOPPED":
                         return False
+                    if res == "SKIPPED_LIKE":
+                        self._enter_like_waiting_pause()
+                        return False
                     if res == "SKIPPED_NO_SLOTS":
                         self._consecutive_failures = 0
                         self._reset_failed_handle()
@@ -1398,6 +1513,11 @@ class AutoTaskEngine:
                 task = screen.current_task or TaskItem(
                     self._primary_enabled_platform(), TaskAction.FOLLOW, handle="@task"
                 )
+                if task.action == TaskAction.LIKE:
+                    self._log("WARN", "Phát hiện nhiệm vụ Lượt thích — bỏ qua, tuyệt đối không làm!")
+                    self._dismiss_modal(screen)
+                    self._consecutive_failures = 0
+                    return True
                 if task.platform not in self._enabled_platforms():
                     self._log("INFO", f"Bỏ qua task {task.platform.display_name} (đang tắt)")
                     self._dismiss_modal(screen)
@@ -1407,7 +1527,7 @@ class AutoTaskEngine:
                 res = self._start_xml_modal_and_open_link(screen.start_button)
                 if res == "STOPPED":
                     return False
-                if res == "SKIPPED_NO_SLOTS":
+                if res in ("SKIPPED_NO_SLOTS", "SKIPPED_LIKE"):
                     self._consecutive_failures = 0
                     self._reset_failed_handle()
                     return True
@@ -1415,6 +1535,11 @@ class AutoTaskEngine:
                 task = screen.current_task or TaskItem(
                     self._primary_enabled_platform(), TaskAction.FOLLOW, handle="@task"
                 )
+                if task.action == TaskAction.LIKE:
+                    self._log("WARN", "Phát hiện nhiệm vụ Lượt thích — hủy bỏ, không làm!")
+                    self._cancel_stuck_active_task()
+                    self._consecutive_failures = 0
+                    return False
                 with self._lock:
                     self.state.current_task = task
                 if screen.profile_link_node is not None:
@@ -1443,17 +1568,17 @@ class AutoTaskEngine:
             png = self._capture_chrome_png()
             layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
             ig_count = self._update_ig_remaining_from_png(png)
-            if ig_count is not None and layout != "MODAL_ACTION" and self._is_below_task_quota(ig_count):
-                if layout in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS"):
-                    self.bridge.press_back()
-                    self._wait(0.7)
-                self._in_modal_chain = False
-                self._enter_waiting_tasks(ig_count)
+            if self._pause_if_below_quota(layout, ig_count):
                 return False
+            if self._is_like_modal_png(png):
+                self._dismiss_like_modal()
+                return True
             if layout == "MODAL_NO_SLOTS":
                 layout, link_cy = self._skip_consecutive_no_slots(link_cy)
                 if layout == "STOPPED":
                     return False
+                if layout == "MODAL_LIKE":
+                    return True
             if layout == "MODAL_ACTION" and link_cy is None and ig_count is not None:
                 self._tap_point("next_btn", "Bấm Nhiệm vụ tiếp theo (màn duyệt)")
                 if self._wait(1.8):
@@ -1461,10 +1586,17 @@ class AutoTaskEngine:
                 png = self._capture_chrome_png()
                 layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
                 ig_count = self._update_ig_remaining_from_png(png)
+                if self._pause_if_below_quota(layout, ig_count):
+                    return False
+                if self._is_like_modal_png(png):
+                    self._dismiss_like_modal()
+                    return True
                 if layout == "MODAL_NO_SLOTS":
                     layout, link_cy = self._skip_consecutive_no_slots(link_cy)
                     if layout == "STOPPED":
                         return False
+                    if layout == "MODAL_LIKE":
+                        return True
             if layout == "MODAL_ACTION":
                 self._tap_detected_link(link_cy)
             elif layout == "MODAL_NO_SLOTS":
@@ -1477,7 +1609,7 @@ class AutoTaskEngine:
                 res = self._start_modal_and_open_link()
                 if res == "STOPPED":
                     return False
-                if res == "SKIPPED_NO_SLOTS":
+                if res in ("SKIPPED_NO_SLOTS", "SKIPPED_LIKE"):
                     self._consecutive_failures = 0
                     return True
             elif layout == "TASK_LIST":
@@ -1487,6 +1619,9 @@ class AutoTaskEngine:
                 res = self._start_modal_and_open_link()
                 if res == "STOPPED":
                     return False
+                if res == "SKIPPED_LIKE":
+                    self._enter_like_waiting_pause()
+                    return False
                 if res == "SKIPPED_NO_SLOTS":
                     self._consecutive_failures = 0
                     return True
@@ -1494,7 +1629,7 @@ class AutoTaskEngine:
                 res = self._start_modal_and_open_link()
                 if res == "STOPPED":
                     return False
-                if res == "SKIPPED_NO_SLOTS":
+                if res in ("SKIPPED_NO_SLOTS", "SKIPPED_LIKE"):
                     self._consecutive_failures = 0
                     return True
 
@@ -1516,6 +1651,11 @@ class AutoTaskEngine:
             self._consecutive_failures = 0
             self._reset_failed_handle()
             self._in_modal_chain = True
+            return True
+        if self._skipped_like:
+            self._skipped_like = False
+            self._consecutive_failures = 0
+            self._in_modal_chain = False
             return True
         if not opened:
             fg_fail = self.bridge.get_foreground_package()
@@ -1697,7 +1837,8 @@ class AutoTaskEngine:
             self._tap_next_task(screen)
             return True
 
-        if screen.screen_type == PrSocialScreenType.TASK_LIST:
+        opened_from_list = screen.screen_type == PrSocialScreenType.TASK_LIST
+        if opened_from_list:
             screen = self._open_top_task_card(screen)
             if screen is None:
                 return False
@@ -1706,6 +1847,14 @@ class AutoTaskEngine:
                 return False
 
         prev_task = screen.current_task
+        if prev_task is not None and prev_task.action == TaskAction.LIKE:
+            self._log("WARN", "Phát hiện nhiệm vụ Lượt thích — bỏ qua, tuyệt đối không làm!")
+            self._dismiss_modal(screen)
+            if opened_from_list:
+                self._enter_like_waiting_pause()
+            else:
+                self._consecutive_failures = 0
+            return False
         if screen.screen_type == PrSocialScreenType.TASK_MODAL_START:
             if (
                 prev_task is not None
@@ -1725,6 +1874,10 @@ class AutoTaskEngine:
                 return False
 
         task = screen.current_task or prev_task or self.state.current_task
+        if task is not None and task.action == TaskAction.LIKE:
+            self._log("WARN", "Phát hiện nhiệm vụ Lượt thích — bỏ qua, tuyệt đối không làm!")
+            self._dismiss_modal(screen)
+            return False
         if task is not None and prev_task is not None and not task.handle and prev_task.handle:
             task.handle = prev_task.handle
         if task is not None and prev_task is not None and task.reward_usd <= 0 and prev_task.reward_usd > 0:
@@ -2127,6 +2280,8 @@ class AutoTaskEngine:
         allow_coord_fallback: bool = False,
         fast_mode: bool = False,
     ) -> tuple[bool, str]:
+        if task.action == TaskAction.LIKE:
+            return (False, "Bỏ qua nhiệm vụ Lượt thích (không làm)")
         plat_name = task.platform.display_name
         self._set_status(
             EngineStatus.RUNNING,
@@ -2426,6 +2581,7 @@ class AutoTaskEngine:
     def _record_result(
         self, task: TaskItem, status: str, reason: str, started_at: float
     ) -> None:
+        self._waiting_reason = ""
         duration = round(max(0.0, time.monotonic() - started_at), 1)
         entry = HistoryEntry(
             timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

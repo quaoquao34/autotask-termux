@@ -424,6 +424,9 @@ def find_top_task_card(
         plat = _parse_platform(node.combined_label)
         if plat is None or plat not in enabled_platforms:
             continue
+        action = _parse_action(node.combined_label)
+        if action == TaskAction.LIKE:
+            continue
         target = node.clickable_target()
         # Walk up up to 3 levels if needed to grab the enclosing card with handle & reward
         card = target
@@ -451,7 +454,7 @@ def find_top_task_card(
         slots = int(slots_m.group(1).replace(",", "")) if slots_m else None
         item = TaskItem(
             platform=plat,
-            action=_parse_action(node.combined_label),
+            action=action,
             handle=_parse_handle(card_text),
             reward_usd=_parse_reward(card_text),
             slots_left=slots,

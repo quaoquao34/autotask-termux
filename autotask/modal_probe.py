@@ -1003,3 +1003,117 @@ def probe_cancel_confirm_btn(png_bytes: bytes) -> tuple[int, int] | None:
         target_y = min(int(h * 0.91), orange_bottom + max(25, int(h * 0.045)))
         return (int(w * 0.697), target_y)
     return None
+
+
+def probe_modal_is_like_task(png_bytes: bytes) -> bool:
+    """Detect a 'Lượt thích trên Instagram' modal (centered 1-line title starting with 'L', no @handle)."""
+    lay, _ = probe_modal_layout(png_bytes)
+    if lay not in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS", "MODAL_ACTION"):
+        return False
+    info = _inspect_png(png_bytes)
+    if info is None or info[0] < 200 or info[1] < 400:
+        return False
+    w0, h0, _, _ = info
+    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.62) + 1))
+    if decoded is None:
+        return False
+    w, h, rgb = decoded
+
+    xl, xr = int(w * 0.04), int(w * 0.22)
+    bg_x = min(w - 1, int(w * 0.80))
+    min_sat_cols = max(12, int(w * 0.018))
+    sat_clusters: list[list[tuple[int, int]]] = []
+    cur: list[tuple[int, int]] = []
+    for y in range(int(h * 0.22), int(h * 0.58)):
+        row = y * w * 3
+        bi = row + bg_x * 3
+        bg = (rgb[bi] + rgb[bi + 1] + rgb[bi + 2]) // 3
+        if not (bg >= 238 or 17 <= bg <= 30):
+            if cur:
+                sat_clusters.append(cur)
+                cur = []
+            continue
+        cnt = 0
+        rx = 0
+        for x in range(xl, xr):
+            idx = row + x * 3
+            r, g, b = rgb[idx], rgb[idx + 1], rgb[idx + 2]
+            if max(r, g, b) - min(r, g, b) >= 65:
+                cnt += 1
+                if x > rx:
+                    rx = x
+        if cnt >= min_sat_cols:
+            cur.append((y, rx))
+        else:
+            if cur:
+                sat_clusters.append(cur)
+                cur = []
+    if cur:
+        sat_clusters.append(cur)
+
+    min_ih = max(24, int(h * 0.042))
+    max_ih = int(h * 0.095)
+    valid = [c for c in sat_clusters if min_ih <= (c[-1][0] - c[0][0] + 1) <= max_ih]
+    if not valid:
+        return False
+
+    c = valid[0]
+    y0, y1 = c[0][0], c[-1][0]
+    ih = y1 - y0 + 1
+    max_sat_x = max(rx for _, rx in c)
+    tx0 = max(max_sat_x + 6, int(w * 0.18))
+    tx1 = min(w - 4, int(w * 0.76))
+    min_row_cols = max(15, int(w * 0.025))
+
+    def _occ(yf0: float, yf1: float) -> int:
+        ya = y0 + int(ih * yf0)
+        yb = min(h - 1, y0 + int(ih * yf1))
+        rows_hit = 0
+        for y in range(ya, yb + 1):
+            row = y * w * 3
+            bi = row + bg_x * 3
+            bg = (rgb[bi] + rgb[bi + 1] + rgb[bi + 2]) // 3
+            cols = 0
+            for x in range(tx0, tx1):
+                idx = row + x * 3
+                lum = (rgb[idx] + rgb[idx + 1] + rgb[idx + 2]) // 3
+                if abs(lum - bg) >= 48:
+                    cols += 1
+            if cols >= min_row_cols:
+                rows_hit += 1
+        return rows_hit
+
+    top_occ = _occ(0.0, 0.24)
+    mid_occ = _occ(0.28, 0.68)
+    bot_occ = _occ(0.75, 1.00)
+    if not (top_occ <= max(4, int(ih * 0.05)) and bot_occ == 0 and mid_occ >= max(10, int(ih * 0.16))):
+        return False
+
+    # Verify first title glyph starts like capital 'L' (narrow upper stem, wide horizontal bottom foot)
+    ya_m, yb_m = y0 + int(ih * 0.25), min(h - 1, y0 + int(ih * 0.72))
+    scan_x1 = min(w, tx0 + max(16, int(w * 0.06)))
+    glyph_rows: list[int] = []
+    for y in range(ya_m, yb_m + 1):
+        row = y * w * 3
+        bi = row + bg_x * 3
+        bg = (rgb[bi] + rgb[bi + 1] + rgb[bi + 2]) // 3
+        xs = [
+            x
+            for x in range(tx0, scan_x1)
+            if abs(((rgb[row + x * 3] + rgb[row + x * 3 + 1] + rgb[row + x * 3 + 2]) // 3) - bg) >= 50
+        ]
+        if len(xs) >= 3:
+            w_first = 1
+            for k in range(1, len(xs)):
+                if xs[k] - xs[k - 1] <= 2:
+                    w_first += 1
+                else:
+                    break
+            glyph_rows.append(w_first)
+    if len(glyph_rows) < 10:
+        return False
+    q = max(3, len(glyph_rows) // 4)
+    top_w = sum(glyph_rows[:q]) / q
+    mid_w = sum(glyph_rows[q : len(glyph_rows) - q]) / max(1, len(glyph_rows) - 2 * q)
+    bot_w = sum(glyph_rows[-q:]) / q
+    return bool(bot_w >= top_w * 1.6 and bot_w >= mid_w * 1.6 and bot_w >= max(6, int(w * 0.012)))

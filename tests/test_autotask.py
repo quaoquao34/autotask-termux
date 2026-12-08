@@ -13,7 +13,7 @@ import main as app_main
 from autotask.bridge import AndroidShellBridge, BridgeStatus, CommandResult
 from autotask.demo import DemoBridge
 from autotask.engine import AutoTaskEngine
-from autotask.modal_probe import _DIGIT_TEMPLATES_8X12, _THIN_DIGIT_TEMPLATES_8X12, parse_png_rgb, probe_active_task_continue_btn, probe_cancel_confirm_btn, probe_ig_chip_unselected, probe_ig_task_count, probe_ig_web_screen, probe_modal_layout
+from autotask.modal_probe import _DIGIT_TEMPLATES_8X12, _THIN_DIGIT_TEMPLATES_8X12, parse_png_rgb, probe_active_task_continue_btn, probe_cancel_confirm_btn, probe_ig_chip_unselected, probe_ig_task_count, probe_ig_web_screen, probe_modal_is_like_task, probe_modal_layout
 from autotask.models import EngineConfig, EngineState, EngineStatus, Platform, TaskAction
 from autotask.platforms import find_picker_latest_image, probe_instagram, probe_tiktok, probe_youtube
 from autotask.pr_social import PrSocialScreenType, analyze_pr_social_screen
@@ -371,6 +371,7 @@ def _make_probe_png(
     all_tab_selected: bool = False,
     ig_header_digits: str | None = None,
     single_ig_long_title: bool = False,
+    modal_task_kind: str | None = None,
 ) -> bytes:
     """Build a compact RGB PNG matching Chrome WebView layout geometry for tests."""
     bg = bytes((255, 255, 255) if light_theme else (10, 12, 16))
@@ -507,6 +508,37 @@ def _make_probe_png(
     if gray_pair_range is not None:
         _fill(gray_pair_range[0], gray_pair_range[1], 0.045, 0.48, (237, 242, 244))
         _fill(gray_pair_range[0], gray_pair_range[1], 0.52, 0.955, (237, 242, 244))
+    if modal_task_kind in ("like", "follow"):
+        sheet_bg = (255, 255, 255) if light_theme else (19, 20, 24)
+        fg_t = (20, 22, 26) if light_theme else (238, 240, 244)
+        y0_m = int(h * 0.33)
+        icon_h_m = max(28, int(h * 0.062))
+        y1_m = min(h, y0_m + icon_h_m)
+        _fill(y0_m / h, y1_m / h, 0.04, 0.95, sheet_bg)
+        mx0, mx1 = int(w * 0.06), int(w * 0.16)
+        mpatch = bytes((235, 70, 120)) * max(1, mx1 - mx0)
+        for y in range(y0_m, y1_m):
+            rows[y][mx0 * 3 : mx1 * 3] = mpatch
+        tx0_m = max(mx1 + 8, int(w * 0.19))
+        if modal_task_kind == "like":
+            ty0_m = y0_m + int(icon_h_m * 0.30)
+            ty1_m = min(y1_m, y0_m + int(icon_h_m * 0.64))
+            th_m = max(12, ty1_m - ty0_m)
+            stem_w = max(5, int(w * 0.008))
+            foot_w = max(12, int(w * 0.021))
+            bar_x0 = tx0_m + foot_w + max(6, int(w * 0.012))
+            bar_x1 = min(int(w * 0.72), bar_x0 + int(w * 0.38))
+            fg_b = bytes(fg_t)
+            for idx_y in range(th_m):
+                y = ty0_m + idx_y
+                if y >= h:
+                    break
+                cur_lw = foot_w if idx_y >= int(th_m * 0.72) else stem_w
+                rows[y][tx0_m * 3 : (tx0_m + cur_lw) * 3] = fg_b * cur_lw
+                rows[y][bar_x0 * 3 : bar_x1 * 3] = fg_b * max(1, bar_x1 - bar_x0)
+        else:
+            _fill((y0_m + int(icon_h_m * 0.04)) / h, (y0_m + int(icon_h_m * 0.32)) / h, tx0_m / w, 0.68, fg_t)
+            _fill((y0_m + int(icon_h_m * 0.68)) / h, (y0_m + int(icon_h_m * 0.96)) / h, tx0_m / w, 0.56, fg_t)
 
     raw = b"".join(b"\x00" + bytes(r) for r in rows)
 
@@ -2431,6 +2463,185 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         self.assertLess(bridge.taps[0][1], 1150)
         self.assertEqual(engine.state.ig_remaining_tasks, 5)
         self.assertEqual(engine.state.status, EngineStatus.WAITING_TASKS)
+
+    def test_find_top_task_card_never_selects_like_tasks(self) -> None:
+        like_first_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][720,1280]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/tasks" bounds="[80,40][640,95]" />
+    <node clickable="true" bounds="[20,600][700,720]">
+      <node text="Lượt thích trên Instagram" bounds="[140,620][540,655]" />
+      <node text="còn 1,580" bounds="[140,665][360,695]" />
+      <node text="$0.0009" bounds="[560,640][680,680]" />
+    </node>
+    <node clickable="true" bounds="[20,740][700,860]">
+      <node text="Theo dõi trên Instagram" bounds="[140,760][540,795]" />
+      <node text="@Adrian.pavlo · còn 486" bounds="[140,805][540,835]" />
+      <node text="$0.0019" bounds="[560,780][680,820]" />
+    </node>
+  </node>
+</hierarchy>"""
+        screen = analyze_pr_social_screen(parse_ui_xml(like_first_xml), {Platform.INSTAGRAM})
+        self.assertEqual(screen.screen_type, PrSocialScreenType.TASK_LIST)
+        self.assertIsNotNone(screen.top_card_task)
+        assert screen.top_card_task is not None
+        self.assertEqual(screen.top_card_task.action, TaskAction.FOLLOW)
+        self.assertEqual(screen.top_card_task.handle, "@Adrian.pavlo")
+
+        only_like_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][720,1280]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/tasks" bounds="[80,40][640,95]" />
+    <node text="PR Nhiệm vụ" bounds="[20,150][300,200]" />
+    <node clickable="true" bounds="[20,600][700,720]">
+      <node text="Lượt thích trên Instagram" bounds="[140,620][540,655]" />
+      <node text="còn 1,580" bounds="[140,665][360,695]" />
+      <node text="$0.0009" bounds="[560,640][680,680]" />
+    </node>
+  </node>
+</hierarchy>"""
+        screen_only_like = analyze_pr_social_screen(parse_ui_xml(only_like_xml), {Platform.INSTAGRAM})
+        self.assertEqual(screen_only_like.screen_type, PrSocialScreenType.TASK_LIST)
+        self.assertIsNone(screen_only_like.top_card_node)
+        self.assertIsNone(screen_only_like.top_card_task)
+
+    def test_probe_modal_is_like_task_light_and_dark_and_rejects_follow(self) -> None:
+        like_lt = _make_probe_png(720, 1280, light_theme=True, orange_range=(0.91, 0.97), modal_task_kind="like")
+        like_dk = _make_probe_png(720, 1280, light_theme=False, orange_range=(0.91, 0.97), modal_task_kind="like")
+        follow_lt = _make_probe_png(720, 1280, light_theme=True, orange_range=(0.91, 0.97), modal_task_kind="follow")
+        follow_dk = _make_probe_png(720, 1280, light_theme=False, orange_range=(0.91, 0.97), modal_task_kind="follow")
+        self.assertTrue(probe_modal_is_like_task(like_lt))
+        self.assertTrue(probe_modal_is_like_task(like_dk))
+        self.assertFalse(probe_modal_is_like_task(follow_lt))
+        self.assertFalse(probe_modal_is_like_task(follow_dk))
+
+    def test_never_starts_like_task_in_hybrid_or_ui_mode(self) -> None:
+        list_png = _make_probe_png(720, 1280, light_theme=True, ig_header_digits="6")
+        like_modal_png = _make_probe_png(
+            720,
+            1280,
+            light_theme=True,
+            orange_range=(0.91, 0.97),
+            modal_task_kind="like",
+        )
+
+        class _LikeModalBridge:
+            def __init__(self, start_screen: str) -> None:
+                self.screen = start_screen
+                self.taps: list[tuple[int, int]] = []
+                self.backs = 0
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "ok", screen_width=720, screen_height=1280)
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return None
+
+            def capture_screen_png(self) -> bytes:
+                return like_modal_png if self.screen == "like_modal" else list_png
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                if self.screen == "list" and 730 <= y <= 810:
+                    self.screen = "like_modal"
+                return True
+
+            def press_back(self) -> bool:
+                self.backs += 1
+                if self.screen == "like_modal":
+                    self.screen = "list"
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def take_screenshot(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            min_remaining_tasks=5,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+
+        # 1) Inside _in_modal_chain landing on Lượt thích modal -> closes via Back, NEVER taps Bắt đầu!
+        b_chain = _LikeModalBridge("like_modal")
+        eng_chain = AutoTaskEngine(bridge=b_chain, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        eng_chain.check_bridge()
+        eng_chain._chrome_opaque = True
+        eng_chain._in_modal_chain = True
+        self.assertTrue(eng_chain.run_single_cycle())
+        self.assertEqual(b_chain.taps, [])
+        self.assertEqual(b_chain.backs, 1)
+        self.assertFalse(eng_chain._in_modal_chain)
+        self.assertEqual(eng_chain.state.session_done, 0)
+
+        # 2) Opening top card on TASK_LIST reveals Lượt thích modal -> presses Back, NEVER taps Bắt đầu, pauses!
+        b_list = _LikeModalBridge("list")
+        eng_list = AutoTaskEngine(bridge=b_list, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        eng_list.check_bridge()
+        eng_list._chrome_opaque = True
+        self.assertFalse(eng_list.run_single_cycle())
+        # Only 1 tap (task_card), NEVER tapped start_btn (~1203)
+        self.assertEqual(len(b_list.taps), 1)
+        self.assertLess(b_list.taps[0][1], 900)
+        self.assertEqual(b_list.backs, 1)
+        self.assertEqual(eng_list.state.status, EngineStatus.WAITING_TASKS)
+
+        # 3) XML/UI mode seeing TASK_MODAL_START "Lượt thích trên Instagram" -> closes via X, NEVER taps Bắt đầu!
+        like_modal_xml = parse_ui_xml("""<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][720,1280]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/tasks" bounds="[80,40][640,95]" />
+    <node bounds="[0,400][720,1240]">
+      <node text="Lượt thích trên Instagram" bounds="[140,445][560,480]" />
+      <node clickable="true" content-desc="Đóng" text="✕" bounds="[610,435][690,500]" />
+      <node text="$0.0009" bounds="[30,570][160,610]" />
+      <node text="Mở bài đăng và nhấn &quot;Thích&quot;" bounds="[130,700][580,745]" />
+      <node clickable="true" text="Bắt đầu · $0.0009" bounds="[35,1140][685,1215]" />
+    </node>
+  </node>
+</hierarchy>""")
+
+        class _UiLikeBridge(_LikeModalBridge):
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return like_modal_xml
+
+            def capture_screen_png(self):
+                return None
+
+        ui_bridge = _UiLikeBridge("like_modal")
+        ui_cfg = EngineConfig(
+            backend="su",
+            click_mode="ui",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        eng_ui = AutoTaskEngine(bridge=ui_bridge, config=ui_cfg, state=EngineState(), sleep_fn=lambda _: None)
+        eng_ui.check_bridge()
+        self.assertFalse(eng_ui.run_single_cycle())
+        # Tapped close X (~650, 467), NEVER start_btn (360, 1177)
+        self.assertTrue(all(y < 1000 for _, y in ui_bridge.taps))
 
 
 if __name__ == "__main__":
