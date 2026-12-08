@@ -459,3 +459,216 @@ def probe_ig_web_screen(png_bytes: bytes) -> tuple[str, tuple[int, int] | None]:
             return ("ALREADY_FOLLOWING", None)
 
     return ("UNKNOWN", None)
+
+
+# Canonical 8x12 bitmaps for bold digits 0-9 rendered under pr.social platform chips
+_DIGIT_TEMPLATES_8X12: dict[str, tuple[str, ...]] = {
+    "0": (
+        "..###...", ".######.", ".##..##.", "###..###", "###..###", "##...###",
+        "###..###", "###..###", "###..###", "###..##.", ".######.", "..####..",
+    ),
+    "1": (
+        "...##...", ".#####..", ".#####..", ".#.###..", "...###..", "...###..",
+        "...###..", "...###..", "...###..", "...###..", "########", "########",
+    ),
+    "2": (
+        "..###...", ".######.", "###..###", "##...###", ".....###", ".....##.",
+        "....###.", "..####..", ".####...", ".###....", "########", "########",
+    ),
+    "3": (
+        "..####..", ".######.", "###..##.", "###..###", ".....##.", "...###..",
+        "...####.", ".....###", "##...###", "###..###", ".######.", "..####..",
+    ),
+    "4": (
+        "....##..", "...###..", "..####..", "..####..", ".##.##..", ".##.##..",
+        "###.##..", "##..##..", "########", "########", "....##..", "....##..",
+    ),
+    "5": (
+        ".######.", "#######.", "###.....", "###.....", "#######.", "#######.",
+        ".#...###", "......##", "##...###", "###.####", ".######.", "..###...",
+    ),
+    "6": (
+        "...###..", ".######.", ".###.###", "###..###", "###.##..", "#######.",
+        "########", "###..###", "###..###", "###..###", ".######.", "..####..",
+    ),
+    "7": (
+        "########", "########", ".....###", ".....##.", "....###.", "....##..",
+        "...###..", "...###..", "..###...", "..###...", "..##....", ".###....",
+    ),
+    "8": (
+        "...##...", ".######.", "###..##.", "###..##.", ".##..##.", "..####..",
+        ".######.", "###..###", "##...###", "###..###", ".######.", "...##...",
+    ),
+    "9": (
+        "..###...", ".######.", "###..##.", "##...##.", "##...###", "########",
+        "########", ".###.###", "##...##.", "###.###.", ".#####..", "..###...",
+    ),
+}
+
+
+def _split_digit_spans(mat: list[list[int]]) -> list[tuple[int, int]]:
+    col_sums = [sum(mat[r][c] for r in range(len(mat))) for c in range(len(mat[0]))]
+    raw: list[tuple[int, int]] = []
+    in_s: int | None = None
+    for c, s in enumerate(col_sums):
+        if s > 0 and in_s is None:
+            in_s = c
+        elif s == 0 and in_s is not None:
+            raw.append((in_s, c - 1))
+            in_s = None
+    if in_s is not None:
+        raw.append((in_s, len(col_sums) - 1))
+
+    gh = len(mat)
+    spans: list[tuple[int, int]] = []
+    for x0, x1 in raw:
+        sw = x1 - x0 + 1
+        if sw >= max(16, int(gh * 1.08)):
+            n_parts = max(2, round(sw / (gh * 0.72)))
+            splits = [x0]
+            for k in range(1, n_parts):
+                target = x0 + int(sw * k / n_parts)
+                lo = max(x0 + 4, target - 5)
+                hi = min(x1 - 4, target + 5)
+                if hi >= lo:
+                    splits.append(min(range(lo, hi + 1), key=lambda cx: col_sums[cx]))
+            splits.append(x1)
+            for idx in range(len(splits) - 1):
+                a = splits[idx] + (1 if idx > 0 else 0)
+                b = splits[idx + 1] - (1 if idx + 1 < len(splits) - 1 else 0)
+                if b >= a:
+                    spans.append((a, b))
+        else:
+            spans.append((x0, x1))
+    return spans
+
+
+def probe_ig_task_count(png_bytes: bytes) -> int | None:
+    """Read the remaining Instagram task count displayed below the IG platform logo.
+
+    Works on Light/Dark themes and when uncovered above 'Nhiệm vụ tiếp theo →'.
+    Returns None when the IG chip is obscured or confidence is low.
+    """
+    info = _inspect_png(png_bytes)
+    if info is None:
+        return None
+    w0, h0, _, _ = info
+    if w0 < 200 or h0 < 400:
+        return None
+    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.40) + 1))
+    if decoded is None:
+        return None
+    w, h, rgb = decoded
+
+    cx = int(w * 0.312)
+    hw = max(12, int(w * 0.065))
+    x_edge_l = max(0, cx - hw)
+    x_edge_r = min(w - 1, cx + hw)
+    x_scan_l = max(0, cx - hw + 6)
+    x_scan_r = min(w, cx + hw - 5)
+    if x_scan_r <= x_scan_l + 6:
+        return None
+
+    rows_info: list[tuple[int, int, int, int]] = []
+    for y in range(int(h * 0.18), int(h * 0.36)):
+        row = y * w * 3
+        el = (rgb[row + x_edge_l * 3] + rgb[row + x_edge_l * 3 + 1] + rgb[row + x_edge_l * 3 + 2]) // 3
+        er = (rgb[row + x_edge_r * 3] + rgb[row + x_edge_r * 3 + 1] + rgb[row + x_edge_r * 3 + 2]) // 3
+        bg = (el + er) // 2
+        md = 0
+        ms = 0
+        for x in range(x_scan_l, x_scan_r):
+            idx = row + x * 3
+            r, g, b = rgb[idx], rgb[idx + 1], rgb[idx + 2]
+            lum = (r + g + b) // 3
+            d = abs(lum - bg)
+            s = max(r, g, b) - min(r, g, b)
+            if d > md:
+                md = d
+            if s > ms:
+                ms = s
+        rows_info.append((y, bg, md, ms))
+
+    active = [item for item in rows_info if item[2] > 25]
+    chunks: list[list[tuple[int, int, int, int]]] = []
+    for item in active:
+        if not chunks or item[0] - chunks[-1][-1][0] > 3:
+            chunks.append([item])
+        else:
+            chunks[-1].append(item)
+
+    patch: tuple[int, int, int, int, int, int] | None = None
+    for i, c in enumerate(chunks):
+        ch_h = c[-1][0] - c[0][0] + 1
+        max_sat = max(r[3] for r in c)
+        if ch_h >= max(12, int(h * 0.032)) and max_sat >= 70 and i + 1 < len(chunks):
+            nc = chunks[i + 1]
+            nh = nc[-1][0] - nc[0][0] + 1
+            gap = nc[0][0] - c[-1][0]
+            if max(7, int(h * 0.008)) <= nh <= max(16, int(h * 0.028)) and gap <= max(10, int(h * 0.025)):
+                ya, yb = nc[0][0], nc[-1][0]
+                bg_med = sorted(r[1] for r in nc)[len(nc) // 2]
+                max_c = max(r[2] for r in nc)
+                thresh = max(28, int(max_c * 0.45))
+                xa = max(0, cx - hw + 4)
+                xb = min(w - 1, cx + hw - 4)
+                patch = (ya, yb, xa, xb, bg_med, thresh)
+                break
+    if patch is None:
+        return None
+
+    ya, yb, xa, xb, bg, thresh = patch
+    mat = [
+        [
+            1
+            if abs(
+                ((rgb[(y * w + x) * 3] + rgb[(y * w + x) * 3 + 1] + rgb[(y * w + x) * 3 + 2]) // 3)
+                - bg
+            )
+            >= thresh
+            else 0
+            for x in range(xa, xb + 1)
+        ]
+        for y in range(ya, yb + 1)
+    ]
+    spans = _split_digit_spans(mat)
+    if not spans or len(spans) > 4:
+        return None
+
+    digits: list[str] = []
+    min_h = max(6, int(h * 0.008))
+    for sx0, sx1 in spans:
+        sub = [row[sx0 : sx1 + 1] for row in mat]
+        while sub and sum(sub[0]) == 0:
+            sub.pop(0)
+        while sub and sum(sub[-1]) == 0:
+            sub.pop()
+        if not sub or not sub[0]:
+            return None
+        sh, sw2 = len(sub), len(sub[0])
+        if sh < min_h or sw2 < 2:
+            return None
+        # Narrow sans-serif '1' fallback
+        if sw2 / sh <= 0.36 and (sum(sum(r) for r in sub) / (sh * sw2)) >= 0.55:
+            digits.append("1")
+            continue
+
+        best_d: str | None = None
+        best_score = -1.0
+        for d, tpl in _DIGIT_TEMPLATES_8X12.items():
+            match = 0
+            for ty in range(12):
+                sy = min(sh - 1, int((ty + 0.5) * sh / 12))
+                for tx in range(8):
+                    sx = min(sw2 - 1, int((tx + 0.5) * sw2 / 8))
+                    if sub[sy][sx] == (1 if tpl[ty][tx] == "#" else 0):
+                        match += 1
+            score = match / 96.0
+            if score > best_score:
+                best_score = score
+                best_d = d
+        if best_d is None or best_score < 0.72:
+            return None
+        digits.append(best_d)
+
+    return int("".join(digits))

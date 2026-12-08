@@ -317,7 +317,7 @@ class AutoTaskTUI:
     def _handle_settings_tab_key(
         self, stdscr: curses.window, key: int, styles: dict[str, int]
     ) -> bool:
-        items_count = 13 + len(TAP_POINT_ORDER)
+        items_count = 14 + len(TAP_POINT_ORDER)
         if key in (curses.KEY_DOWN, ord("j")):
             self.setting_index = (self.setting_index + 1) % items_count
         elif key in (curses.KEY_UP, ord("k")):
@@ -419,8 +419,10 @@ class AutoTaskTUI:
             cfg.toast_enabled = not cfg.toast_enabled
         elif idx == 12:
             cfg.max_tasks_per_run = max(0, cfg.max_tasks_per_run + (5 * delta))
-        elif 13 <= idx < 13 + len(TAP_POINT_ORDER):
-            point_key = TAP_POINT_ORDER[idx - 13]
+        elif idx == 13:
+            cfg.min_remaining_tasks = max(0, cfg.min_remaining_tasks + delta)
+        elif 14 <= idx < 14 + len(TAP_POINT_ORDER):
+            point_key = TAP_POINT_ORDER[idx - 14]
             sw = self.state.screen_width or 720
             sh = self.state.screen_height or 1610
             px, py = cfg.resolve_tap_point(point_key, sw, sh)
@@ -499,7 +501,8 @@ class AutoTaskTUI:
         tt = "TT:✓" if self.config.is_platform_enabled(Platform.TIKTOK) else "TT:✗"
         yt = "YT:✓" if self.config.is_platform_enabled(Platform.YOUTUBE) else "YT:✗"
         cmode = self.config.click_mode.upper()
-        self._safe_add(win, 3, 3, f"Nền tảng: {ig} {tt} {yt} [{cmode}]", styles["green_dim"])
+        rem = f" | Còn:{self.state.ig_remaining_tasks}" if self.state.ig_remaining_tasks is not None else ""
+        self._safe_add(win, 3, 3, _truncate(f"Nền tảng: {ig} {tt} {yt} [{cmode}]{rem}", w - 4), styles["green_dim"])
 
         if h >= 6 and self.state.logs:
             last = self.state.logs[0]
@@ -573,12 +576,17 @@ class AutoTaskTUI:
         if self.state.status == EngineStatus.WAITING_LOGIN:
             pill = " ● Chờ đăng nhập "
             pill_attr = styles["yellow"]
+        elif self.state.status == EngineStatus.WAITING_TASKS:
+            rem_s = self.state.ig_remaining_tasks if self.state.ig_remaining_tasks is not None else "?"
+            pill = f" ● Chờ task IG ({rem_s}<={self.config.min_remaining_tasks}) "
+            pill_attr = styles["yellow"]
         self._safe_add(win, top + 1, 3, pill, pill_attr)
 
         rate_txt = f"TỈ LỆ OK: {self.state.ok_rate}%"
         self._safe_add(win, top + 1, max(3, w - len(rate_txt) - 1), rate_txt, styles["green"])
 
-        count_txt = f"{self.state.session_done} task"
+        rem_txt = f" | IG còn: {self.state.ig_remaining_tasks}" if self.state.ig_remaining_tasks is not None else ""
+        count_txt = f"{self.state.session_done} task{rem_txt}"
         earned_txt = f"Ước tính: ${self.state.total_earned_usd:.4f}"
         self._safe_add(win, top + 2, 4, count_txt, styles["white_bold"])
         self._safe_add(win, top + 2, max(16, w - len(earned_txt) - 1), earned_txt, styles["cyan"])
@@ -749,6 +757,7 @@ class AutoTaskTUI:
             ("Tự chọn ảnh proof TikTok", "BẬT" if cfg.auto_tiktok_upload else "TẮT (Tạm dừng chọn tay)"),
             ("Thông báo Termux Toast", "BẬT" if cfg.toast_enabled else "TẮT"),
             ("Giới hạn task / phiên", "Không giới hạn" if cfg.max_tasks_per_run == 0 else f"{cfg.max_tasks_per_run} task"),
+            ("Ngừng khi IG còn <=", "Tắt (0)" if cfg.min_remaining_tasks == 0 else f"{cfg.min_remaining_tasks} task"),
         ]
         for key in TAP_POINT_ORDER:
             px, py = cfg.resolve_tap_point(key, sw, sh)

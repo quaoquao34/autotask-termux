@@ -9,7 +9,12 @@ from datetime import datetime
 from typing import Callable
 
 from .bridge import KNOWN_BROWSERS, DeviceBridge
-from .modal_probe import probe_ig_web_screen, probe_modal_layout, read_png_dimensions
+from .modal_probe import (
+    probe_ig_task_count,
+    probe_ig_web_screen,
+    probe_modal_layout,
+    read_png_dimensions,
+)
 from .models import (
     EngineConfig,
     EngineState,
@@ -58,6 +63,8 @@ class AutoTaskEngine:
         self._in_modal_chain = False
         self._chrome_opaque = False
         self._skipped_no_slots = False
+        self._pending_task_quota_pause = False
+        self._wait_polls = 0
         self._installed_social_cache: dict[str, bool] = {}
         self._cached_ig_web_probe: tuple[str, tuple[int, int] | None] | None = None
 
@@ -143,6 +150,8 @@ class AutoTaskEngine:
         self._in_modal_chain = False
         self._chrome_opaque = False
         self._skipped_no_slots = False
+        self._pending_task_quota_pause = False
+        self._wait_polls = 0
         self._installed_social_cache.clear()
         self._cached_ig_web_probe = None
         self._set_status(EngineStatus.RUNNING, "ENGINE STARTED — sẵn sàng nhận task")
@@ -239,6 +248,59 @@ class AutoTaskEngine:
         if not png_bytes:
             return ("UNKNOWN", None)
         return self._probe_ig_web_from_png(png_bytes)
+
+    def _update_ig_remaining_from_png(self, png_bytes: bytes | None) -> int | None:
+        if not png_bytes:
+            return None
+        count = probe_ig_task_count(png_bytes)
+        if count is not None:
+            with self._lock:
+                self.state.ig_remaining_tasks = count
+        return count
+
+    def _is_below_task_quota(self, count: int | None) -> bool:
+        limit = self.config.min_remaining_tasks
+        return bool(limit > 0 and count is not None and count <= limit)
+
+    def _enter_waiting_tasks(self, count: int) -> None:
+        limit = self.config.min_remaining_tasks
+        msg = f"IG còn {count} nhiệm vụ (<= {limit}) — tạm ngừng chờ > {limit}..."
+        if self.state.status != EngineStatus.WAITING_TASKS:
+            self._log("WARN", msg, toast=True)
+        self._set_status(EngineStatus.WAITING_TASKS, msg)
+
+    def _log_resume_if_waiting(self, count: int) -> None:
+        if self.state.status == EngineStatus.WAITING_TASKS:
+            limit = self.config.min_remaining_tasks
+            self._log(
+                "OK",
+                f"IG đã lên {count} nhiệm vụ (> {limit}) -> tiếp tục làm tiếp!",
+                toast=True,
+            )
+            self._wait_polls = 0
+            self._set_status(
+                EngineStatus.RUNNING,
+                f"IG còn {count} nhiệm vụ — tiếp tục làm...",
+            )
+
+    def _refresh_pr_social_list(self) -> None:
+        if not self._ensure_browser_front():
+            return
+        png = self._capture_chrome_png()
+        if png:
+            layout, _ = self._probe_modal_from_png(png)
+            if layout in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS"):
+                self.bridge.press_back()
+                if self._wait(0.7):
+                    return
+        self.bridge.swipe(
+            self._screen_w // 2,
+            int(self._screen_h * 0.40),
+            self._screen_w // 2,
+            int(self._screen_h * 0.78),
+            350,
+        )
+        self._wait(1.8)
 
     def _should_use_chrome_social(self, platform: Platform) -> bool:
         mode = (self.config.social_target or "auto").lower()
@@ -658,13 +720,26 @@ class AutoTaskEngine:
             self._log("INFO", "Bấm kiểm tra -> chờ chuyển Nhiệm vụ tiếp theo")
             if self._wait(2.0):
                 return (False, "Đã dừng")
+            last_png: bytes | None = None
             if callable(getattr(self.bridge, "capture_screen_png", None)):
-                for _ in range(2):
-                    layout, link_cy = self._probe_chrome_layout()
+                for _ in range(3):
+                    last_png = self._capture_chrome_png()
+                    if not last_png:
+                        break
+                    layout, link_cy = self._probe_modal_from_png(last_png)
                     if layout != "MODAL_ACTION" or link_cy is None:
                         break
                     if self._wait(0.9):
                         return (False, "Đã dừng")
+            if last_png:
+                ig_count = self._update_ig_remaining_from_png(last_png)
+                if self._is_below_task_quota(ig_count):
+                    assert ig_count is not None
+                    self._pending_task_quota_pause = True
+                    self.bridge.press_back()
+                    self._wait(0.7)
+                    self._in_modal_chain = False
+                    return (True, f"Xác nhận xong (IG còn {ig_count})")
             self._tap_point("next_btn", "Bấm Nhiệm vụ tiếp theo (tọa độ)")
             self._log("INFO", "Bấm Nhiệm vụ tiếp theo (tọa độ)")
             self._in_modal_chain = True
@@ -743,7 +818,18 @@ class AutoTaskEngine:
                 )
                 with self._lock:
                     self.state.current_task = task
-                layout, link_cy = self._probe_chrome_layout()
+                png = self._capture_chrome_png()
+                layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
+                ig_count = self._update_ig_remaining_from_png(png)
+                if ig_count is not None and layout != "MODAL_ACTION":
+                    if self._is_below_task_quota(ig_count):
+                        if layout in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS"):
+                            self.bridge.press_back()
+                            self._wait(0.7)
+                        self._in_modal_chain = False
+                        self._enter_waiting_tasks(ig_count)
+                        return False
+                    self._log_resume_if_waiting(ig_count)
                 if layout == "MODAL_NO_SLOTS":
                     layout, link_cy = self._skip_consecutive_no_slots(link_cy)
                     if layout == "STOPPED":
@@ -840,7 +926,16 @@ class AutoTaskEngine:
             )
             with self._lock:
                 self.state.current_task = task
-            layout, link_cy = self._probe_chrome_layout()
+            png = self._capture_chrome_png()
+            layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
+            ig_count = self._update_ig_remaining_from_png(png)
+            if ig_count is not None and layout != "MODAL_ACTION" and self._is_below_task_quota(ig_count):
+                if layout in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS"):
+                    self.bridge.press_back()
+                    self._wait(0.7)
+                self._in_modal_chain = False
+                self._enter_waiting_tasks(ig_count)
+                return False
             if layout == "MODAL_NO_SLOTS":
                 layout, link_cy = self._skip_consecutive_no_slots(link_cy)
                 if layout == "STOPPED":
@@ -938,6 +1033,10 @@ class AutoTaskEngine:
         if verified:
             self._record_result(task, "OK", verify_reason, started_at)
             self._consecutive_failures = 0
+            if self._pending_task_quota_pause:
+                self._pending_task_quota_pause = False
+                if self.state.ig_remaining_tasks is not None:
+                    self._enter_waiting_tasks(self.state.ig_remaining_tasks)
             return True
 
         self._in_modal_chain = False
@@ -1120,6 +1219,15 @@ class AutoTaskEngine:
                 ):
                     break
 
+                if self.state.status == EngineStatus.WAITING_TASKS:
+                    self._consecutive_failures = 0
+                    if self._wait(10.0):
+                        break
+                    self._wait_polls += 1
+                    if self._wait_polls % 2 == 0:
+                        self._refresh_pr_social_list()
+                    continue
+
                 if not ok:
                     self._consecutive_failures += 1
                     if self._consecutive_failures >= 5:
@@ -1140,7 +1248,7 @@ class AutoTaskEngine:
                         break
         finally:
             self._thread = None
-            if self.state.status == EngineStatus.RUNNING:
+            if self.state.status in (EngineStatus.RUNNING, EngineStatus.WAITING_TASKS):
                 self._set_status(EngineStatus.STOPPED, "ENGINE STOPPED")
 
     def _handle_login_gate(self) -> None:

@@ -73,6 +73,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cập nhật code mới nhất từ GitHub (git pull --ff-only)",
     )
     parser.add_argument(
+        "--min-tasks",
+        type=int,
+        default=None,
+        help="Tạm ngừng khi số nhiệm vụ IG còn lại <= N (mặc định 5, đặt 0 để tắt)",
+    )
+    parser.add_argument(
         "--data-dir",
         type=Path,
         default=None,
@@ -152,6 +158,9 @@ def main(argv: list[str] | None = None) -> int:
         storage.save_config(config)
     elif args.social:
         config.social_target = args.social
+        storage.save_config(config)
+    if args.min_tasks is not None:
+        config.min_remaining_tasks = max(0, args.min_tasks)
         storage.save_config(config)
 
     state = EngineState()

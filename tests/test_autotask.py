@@ -13,7 +13,7 @@ import main as app_main
 from autotask.bridge import AndroidShellBridge, BridgeStatus, CommandResult
 from autotask.demo import DemoBridge
 from autotask.engine import AutoTaskEngine
-from autotask.modal_probe import parse_png_rgb, probe_ig_web_screen, probe_modal_layout
+from autotask.modal_probe import _DIGIT_TEMPLATES_8X12, parse_png_rgb, probe_ig_task_count, probe_ig_web_screen, probe_modal_layout
 from autotask.models import EngineConfig, EngineState, EngineStatus, Platform, TaskAction
 from autotask.platforms import find_picker_latest_image, probe_instagram, probe_tiktok, probe_youtube
 from autotask.pr_social import PrSocialScreenType, analyze_pr_social_screen
@@ -367,6 +367,7 @@ def _make_probe_png(
     blue_btn_range: tuple[float, float] | None = None,
     gray_pair_range: tuple[float, float] | None = None,
     no_slots_banner: bool = False,
+    ig_chip_digits: str | None = None,
 ) -> bytes:
     """Build a compact RGB PNG matching Chrome WebView layout geometry for tests."""
     bg = bytes((255, 255, 255) if light_theme else (10, 12, 16))
@@ -382,6 +383,48 @@ def _make_probe_png(
     if light_theme and (orange_range or gray_pill_range):
         _fill(0.12, 0.25, 0.0, 1.0, (129, 131, 130))
         _fill(0.35, 0.99, 0.0, 1.0, (255, 255, 255))
+
+    if ig_chip_digits is not None:
+        cx = int(w * 0.312)
+        hw = max(12, int(w * 0.065))
+        chip_y0 = int(h * 0.232)
+        chip_y1 = int(h * 0.335)
+        chip_x0 = max(0, cx - hw - 2)
+        chip_x1 = min(w, cx + hw + 3)
+        chip_bg = (11, 17, 19)
+        patch = bytes(chip_bg) * (chip_x1 - chip_x0)
+        for y in range(chip_y0, chip_y1):
+            rows[y][chip_x0 * 3 : chip_x1 * 3] = patch
+
+        logo_y0 = chip_y0 + max(4, int(h * 0.012))
+        logo_h = max(15, int(h * 0.036))
+        logo_x0 = max(chip_x0 + 2, cx - hw + 8)
+        logo_x1 = min(chip_x1 - 2, cx + hw - 7)
+        logo_patch = bytes((235, 70, 120)) * max(1, logo_x1 - logo_x0)
+        for y in range(logo_y0, min(chip_y1, logo_y0 + logo_h)):
+            rows[y][logo_x0 * 3 : logo_x1 * 3] = logo_patch
+
+        dh = max(12, int(h * 0.017))
+        dw = max(8, round(dh * 8 / 12))
+        dg = max(2, round(dw * 0.25))
+        dig_y0 = logo_y0 + logo_h + max(5, int(h * 0.008))
+        total_w = len(ig_chip_digits) * dw + max(0, len(ig_chip_digits) - 1) * dg
+        cur_x = cx - total_w // 2
+        for ch in ig_chip_digits:
+            tpl = _DIGIT_TEMPLATES_8X12[ch]
+            for py in range(dh):
+                y = dig_y0 + py
+                if not (0 <= y < h):
+                    continue
+                ty = min(11, int((py + 0.5) * 12 / dh))
+                for px in range(dw):
+                    x = cur_x + px
+                    if not (0 <= x < w):
+                        continue
+                    tx = min(7, int((px + 0.5) * 8 / dw))
+                    if tpl[ty][tx] == "#":
+                        rows[y][x * 3 : x * 3 + 3] = b"\xff\xff\xff"
+            cur_x += dw + dg
 
     if link_box_range is not None:
         if light_theme:
@@ -1290,6 +1333,241 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         self.assertGreaterEqual(bridge.wait_polls, 6)
         # Only periodic fallback dump (at attempt 4), NOT every poll
         self.assertLessEqual(bridge.dump_calls_during_wait, 1)
+
+    def test_probe_ig_task_count_reads_digits_and_handles_missing(self):
+        for val in ("0", "5", "6", "63"):
+            png_240 = _make_probe_png(240, 480, light_theme=True, ig_chip_digits=val)
+            self.assertEqual(probe_ig_task_count(png_240), int(val), f"failed for 240x480 val={val}")
+        for val in ("0", "5", "6", "63", "105"):
+            png_720 = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits=val)
+            self.assertEqual(probe_ig_task_count(png_720), int(val), f"failed for 720x1280 val={val}")
+            # Still visible when 5_next bottom modal is open
+            next_png = _make_probe_png(
+                720,
+                1280,
+                light_theme=True,
+                orange_range=(0.79, 0.855),
+                ig_chip_digits=val,
+            )
+            self.assertEqual(probe_ig_task_count(next_png), int(val), f"failed on 5_next val={val}")
+        plain = _make_probe_png(720, 1280, light_theme=True)
+        self.assertIsNone(probe_ig_task_count(plain))
+
+    def test_min_tasks_config_persistence_and_engine_pause_on_list(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = Storage(data_dir=Path(tmpdir))
+            cfg = EngineConfig(min_remaining_tasks=7, backend="su", click_mode="hybrid", social_target="chrome")
+            storage.save_config(cfg)
+            loaded = storage.load_config()
+            self.assertEqual(loaded.min_remaining_tasks, 7)
+
+        list_low_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="5")
+
+        class _LowQuotaBridge:
+            def __init__(self) -> None:
+                self.taps: list[tuple[int, int]] = []
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return None
+
+            def capture_screen_png(self) -> bytes:
+                return list_low_png
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                return True
+
+            def press_back(self) -> bool:
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def take_screenshot(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        bridge = _LowQuotaBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            min_remaining_tasks=5,
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        engine = AutoTaskEngine(bridge=bridge, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        engine.check_bridge()
+        self.assertFalse(engine.run_single_cycle())
+        self.assertEqual(engine.state.status, EngineStatus.WAITING_TASKS)
+        self.assertEqual(engine.state.ig_remaining_tasks, 5)
+        self.assertEqual(bridge.taps, [])
+
+    def test_verify_hybrid_after_tap_stops_before_next_when_quota_low_and_resumes(self):
+        start_png = _make_probe_png(720, 1280, light_theme=True, orange_range=(0.902, 0.978))
+        action_png = _make_probe_png(
+            720,
+            1280,
+            light_theme=True,
+            orange_range=(0.833, 0.909),
+            link_box_range=(0.552, 0.617),
+        )
+        ig_follow_png = _make_probe_png(720, 1280, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_done_png = _make_probe_png(720, 1280, light_theme=True, gray_pair_range=(0.66, 0.71))
+        next_low_png = _make_probe_png(
+            720,
+            1280,
+            light_theme=True,
+            orange_range=(0.814, 0.890),
+            ig_chip_digits="5",
+        )
+        next_ok_png = _make_probe_png(
+            720,
+            1280,
+            light_theme=True,
+            orange_range=(0.814, 0.890),
+            ig_chip_digits="8",
+        )
+        list_low_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="5")
+        list_ok_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="8")
+
+        class _QuotaTransitionBridge:
+            def __init__(self) -> None:
+                self.screen = "action"
+                self.resumed_once = False
+                self.taps: list[tuple[int, int]] = []
+                self.swipes = 0
+                self.wait_checks = 0
+                self.next_btn_taps = 0
+                self.open_urls = 0
+                self.back_calls = 0
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return None
+
+            def capture_screen_png(self) -> bytes:
+                return {
+                    "start": start_png,
+                    "action": action_png,
+                    "ig_follow": ig_follow_png,
+                    "ig_done": ig_done_png,
+                    "next_low": next_low_png,
+                    "next_ok": next_ok_png,
+                    "list_low": list_low_png,
+                    "list_ok": list_ok_png,
+                }[self.screen]
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                if self.screen == "list_ok" and abs(x - 360) <= 30 and abs(y - 772) <= 30:
+                    self.screen = "start"
+                elif self.screen == "start" and abs(x - 360) <= 30 and abs(y - 1203) <= 30:
+                    self.screen = "action"
+                elif self.screen == "action" and abs(x - 260) <= 40 and abs(y - 748) <= 40:
+                    self.screen = "ig_follow"
+                elif self.screen == "ig_follow" and abs(y - 876) <= 40:
+                    self.screen = "ig_done"
+                elif self.screen == "action" and abs(x - 360) <= 30 and abs(y - 1115) <= 30:
+                    self.screen = "next_ok" if self.resumed_once else "next_low"
+                elif self.screen == "next_low" and abs(x - 360) <= 30 and abs(y - 1091) <= 30:
+                    self.next_btn_taps += 1
+                elif self.screen == "next_ok" and abs(x - 360) <= 30 and abs(y - 1091) <= 30:
+                    self.screen = "start"
+                return True
+
+            def press_back(self) -> bool:
+                self.back_calls += 1
+                if self.screen in ("ig_follow", "ig_done"):
+                    self.screen = "action"
+                elif self.screen == "next_low":
+                    self.screen = "list_low"
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                self.swipes += 1
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                self.open_urls += 1
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def take_screenshot(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        bridge = _QuotaTransitionBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            min_remaining_tasks=5,
+            next_task_delay_sec=0.01,
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        statuses: list[EngineStatus] = []
+        engine_ref: list[AutoTaskEngine] = []
+
+        def _fake_sleep(secs: float) -> None:
+            eng = engine_ref[0]
+            statuses.append(eng.state.status)
+            if eng.state.status == EngineStatus.WAITING_TASKS:
+                bridge.wait_checks += 1
+                if bridge.wait_checks >= 3:
+                    bridge.resumed_once = True
+                    bridge.screen = "list_ok"
+            elif eng.state.status == EngineStatus.RUNNING and eng.state.session_done >= 2:
+                eng.stop()
+
+        engine = AutoTaskEngine(bridge=bridge, config=cfg, state=EngineState(), sleep_fn=_fake_sleep)
+        engine_ref.append(engine)
+        engine.check_bridge()
+        engine._stop_event.clear()
+        engine.state.status = EngineStatus.RUNNING
+        engine._run_loop()
+
+        self.assertIn(EngineStatus.WAITING_TASKS, statuses)
+        self.assertEqual(bridge.next_btn_taps, 0)
+        self.assertGreaterEqual(bridge.back_calls, 1)
+        self.assertGreaterEqual(bridge.swipes, 1)
+        self.assertEqual(bridge.open_urls, 0)
+        self.assertGreaterEqual(engine.state.session_done, 2)
+        self.assertEqual(engine.state.ig_remaining_tasks, 8)
 
 
 if __name__ == "__main__":
