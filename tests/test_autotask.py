@@ -1251,6 +1251,48 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         self.assertEqual(bridge.link_taps_before_action, 0)
         self.assertEqual(engine._consecutive_failures, 0)
 
+        # Verify skipping > 6 consecutive MODAL_NO_SLOTS (up to 100, stops immediately when layout changes)
+        class _ManyNoSlotsBridge(_NoSlotsThenOkBridge):
+            def __init__(self) -> None:
+                super().__init__()
+                self.no_slots_taps = 0
+                self.screen = "no_slots"
+
+            def capture_screen_png(self) -> bytes:
+                return no_slots_light if self.no_slots_taps < 12 else start_png
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                if self.no_slots_taps < 12 and abs(x - 360) <= 20 and abs(y - 1203) <= 20:
+                    self.no_slots_taps += 1
+                    return True
+                return super().tap(x, y, jitter=jitter)
+
+        many_bridge = _ManyNoSlotsBridge()
+        many_engine = AutoTaskEngine(bridge=many_bridge, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        many_engine.check_bridge()
+        lay, _ = many_engine._skip_consecutive_no_slots()
+        self.assertEqual(many_bridge.no_slots_taps, 12)
+        self.assertEqual(lay, "MODAL_START")
+
+        class _AlwaysNoSlotsBridge(_NoSlotsThenOkBridge):
+            def __init__(self) -> None:
+                super().__init__()
+                self.no_slots_taps = 0
+
+            def capture_screen_png(self) -> bytes:
+                return no_slots_light
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.no_slots_taps += 1
+                return True
+
+        cap_bridge = _AlwaysNoSlotsBridge()
+        cap_engine = AutoTaskEngine(bridge=cap_bridge, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        cap_engine.check_bridge()
+        lay_cap, _ = cap_engine._skip_consecutive_no_slots()
+        self.assertEqual(cap_bridge.no_slots_taps, 100)
+        self.assertEqual(lay_cap, "MODAL_NO_SLOTS")
+
     def test_chrome_only_waits_for_slow_ig_render_without_ui_dump_hang(self) -> None:
         action_png = _make_probe_png(
             w=225, h=400, light_theme=True, orange_range=(0.833, 0.909), link_box_range=(0.552, 0.617)

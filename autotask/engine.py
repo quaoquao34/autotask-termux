@@ -749,9 +749,9 @@ class AutoTaskEngine:
         return not self._wait(1.6)
 
     def _skip_consecutive_no_slots(self, initial_btn_cy: int | None = None) -> tuple[str, int | None]:
-        """Advance through consecutive 'Đã hết chỗ' alerts up to 6 times."""
+        """Advance through consecutive 'Đã hết chỗ' alerts up to 100 times."""
         param = initial_btn_cy
-        for _ in range(6):
+        for _ in range(100):
             if not self._tap_no_slots_next(param):
                 return ("STOPPED", None)
             layout, param = self._probe_chrome_layout()
