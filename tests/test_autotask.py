@@ -2875,6 +2875,256 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         self.assertGreaterEqual(br.swipes, 1)
         self.assertTrue(all(abs(y - 1203) > 30 and abs(x - 260) > 20 for x, y in br.taps))
 
+    def test_start_modal_countdown_spinner_into_action_never_taps_broken_link(self) -> None:
+        start_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.916, 0.960), ig_chip_digits="19"
+        )
+        spinner_png = _make_probe_png(
+            720, 1280, light_theme=True, gray_pill_range=(0.916, 0.960), ig_chip_digits="19"
+        )
+        action_png = _make_probe_png(
+            720,
+            1280,
+            light_theme=True,
+            orange_range=(0.833, 0.909),
+            link_box_range=(0.552, 0.617),
+            ig_chip_digits="19",
+        )
+        ig_follow_png = _make_probe_png(720, 1280, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_done_png = _make_probe_png(720, 1280, light_theme=True, gray_pair_range=(0.66, 0.71))
+        next_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.814, 0.890), ig_chip_digits="18"
+        )
+
+        class _SpinnerTransitionBridge:
+            def __init__(self) -> None:
+                self.screen = "start"
+                self.spinner_captured = 0
+                self.start_btn_taps = 0
+                self.link_taps = 0
+                self.taps: list[tuple[int, int]] = []
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return None
+
+            def capture_screen_png(self) -> bytes:
+                if self.screen == "spinner":
+                    self.spinner_captured += 1
+                return {
+                    "start": start_png,
+                    "spinner": spinner_png,
+                    "action": action_png,
+                    "ig_follow": ig_follow_png,
+                    "ig_done": ig_done_png,
+                    "next": next_png,
+                }[self.screen]
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                if abs(x - 360) <= 25 and abs(y - 1203) <= 25:
+                    self.start_btn_taps += 1
+                    if self.screen == "start":
+                        self.screen = "spinner"
+                elif self.screen == "action" and abs(x - 260) <= 45 and abs(y - 748) <= 45:
+                    self.link_taps += 1
+                    self.screen = "ig_follow"
+                elif self.screen == "ig_follow" and abs(y - 876) <= 45:
+                    self.screen = "ig_done"
+                elif self.screen == "action" and abs(x - 360) <= 25 and abs(y - 1115) <= 25:
+                    self.screen = "next"
+                return True
+
+            def press_back(self) -> bool:
+                if self.screen in ("ig_follow", "ig_done"):
+                    self.screen = "action"
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        br = _SpinnerTransitionBridge()
+
+        def _sleep_and_finish_spinner(sec: float) -> None:
+            # First wait catches spinner in post_png; second wait transitions spinner -> Đang làm (MODAL_ACTION)
+            if br.screen == "spinner" and br.spinner_captured >= 1 and sec >= 0.8:
+                br.screen = "action"
+
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        eng = AutoTaskEngine(
+            bridge=br,
+            config=cfg,
+            state=EngineState(),
+            sleep_fn=_sleep_and_finish_spinner,
+        )
+        eng.check_bridge()
+        eng._chrome_opaque = True
+
+        self.assertTrue(eng.run_single_cycle())
+        # Must tap Bắt đầu exactly ONCE, never a 2nd time onto "Liên kết không hoạt động"
+        self.assertGreaterEqual(br.spinner_captured, 1)
+        self.assertEqual(br.start_btn_taps, 1)
+        self.assertGreaterEqual(br.link_taps, 1)
+        self.assertEqual(br.screen, "next")
+
+    def test_png_decode_cache_avoids_duplicate_decodes_across_probes(self) -> None:
+        import autotask.modal_probe as mp
+
+        png_fast = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.916, 0.960), ig_chip_digits="42"
+        )
+        png_py = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.916, 0.960), ig_chip_digits="37"
+        )
+        fake_rgb = b"\xff\xff\xff" * (720 * 1280)
+
+        with mp._PNG_CACHE_LOCK:
+            mp._PNG_DECODE_CACHE.clear()
+
+        ff_calls = 0
+
+        def _counting_ff(data: bytes, w: int, h: int) -> bytes:
+            nonlocal ff_calls
+            ff_calls += 1
+            return fake_rgb
+
+        with mock.patch.object(mp, "_decode_png_ffmpeg", side_effect=_counting_ff):
+            self.assertFalse(probe_photo_picker_screen(png_fast))
+            self.assertFalse(probe_modal_is_like_task(png_fast))
+            self.assertIsNone(probe_active_task_continue_btn(png_fast))
+            self.assertIsNotNone(parse_png_rgb(png_fast))
+        self.assertEqual(ff_calls, 1)
+
+        with mock.patch.object(mp, "_decode_png_ffmpeg", return_value=None):
+            with mock.patch.object(mp.zlib, "decompress", wraps=mp.zlib.decompress) as spy_decomp:
+                self.assertEqual(probe_ig_task_count(png_py), 37)
+                self.assertFalse(probe_photo_picker_screen(png_py))
+                self.assertEqual(probe_modal_layout(png_py)[0], "MODAL_START")
+                self.assertFalse(probe_modal_is_like_task(png_py))
+        self.assertEqual(spy_decomp.call_count, 1)
+
+    def test_opaque_chrome_skips_dump_ui_and_reuses_initial_png(self) -> None:
+        start_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.916, 0.960), ig_chip_digits="25"
+        )
+        action_png = _make_probe_png(
+            720,
+            1280,
+            light_theme=True,
+            orange_range=(0.833, 0.909),
+            link_box_range=(0.552, 0.617),
+            ig_chip_digits="25",
+        )
+        ig_follow_png = _make_probe_png(720, 1280, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_done_png = _make_probe_png(720, 1280, light_theme=True, gray_pair_range=(0.66, 0.71))
+        next_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.814, 0.890), ig_chip_digits="24"
+        )
+
+        class _OpaqueFastBridge:
+            def __init__(self) -> None:
+                self.screen = "start"
+                self.dump_calls = 0
+                self.pre_start_captures = 0
+                self.started = False
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                self.dump_calls += 1
+                return None
+
+            def capture_screen_png(self) -> bytes:
+                if not self.started:
+                    self.pre_start_captures += 1
+                return {
+                    "start": start_png,
+                    "action": action_png,
+                    "ig_follow": ig_follow_png,
+                    "ig_done": ig_done_png,
+                    "next": next_png,
+                }[self.screen]
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                if abs(x - 360) <= 25 and abs(y - 1203) <= 25:
+                    self.started = True
+                    self.screen = "action"
+                elif self.screen == "action" and abs(x - 260) <= 45 and abs(y - 748) <= 45:
+                    self.screen = "ig_follow"
+                elif self.screen == "ig_follow" and abs(y - 876) <= 45:
+                    self.screen = "ig_done"
+                elif self.screen == "action" and abs(x - 360) <= 25 and abs(y - 1115) <= 25:
+                    self.screen = "next"
+                return True
+
+            def press_back(self) -> bool:
+                if self.screen in ("ig_follow", "ig_done"):
+                    self.screen = "action"
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        br = _OpaqueFastBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        eng = AutoTaskEngine(bridge=br, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        eng.check_bridge()
+        eng._chrome_opaque = True
+
+        self.assertTrue(eng.run_single_cycle())
+        self.assertEqual(br.dump_calls, 0)
+        self.assertEqual(br.pre_start_captures, 1)
+        self.assertEqual(br.screen, "next")
+
 
 if __name__ == "__main__":
     unittest.main()

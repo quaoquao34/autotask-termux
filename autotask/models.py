@@ -167,11 +167,11 @@ class EngineConfig:
             Platform.YOUTUBE.value: False,
         }
     )
-    action_delay_min: float = 0.6
-    action_delay_max: float = 1.2
+    action_delay_min: float = 0.25
+    action_delay_max: float = 0.55
     load_timeout_sec: float = 18.0
     verify_timeout_sec: float = 25.0
-    next_task_delay_sec: float = 1.5
+    next_task_delay_sec: float = 0.6
     auto_tiktok_upload: bool = False
     screenshot_dir: str = "/sdcard/Pictures/AutoTaskPro"
     toast_enabled: bool = True

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import shutil
 import struct
 import subprocess
+import threading
 import zlib
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_PNG_DECODE_CACHE_MAX = 6
+_PNG_CACHE_LOCK = threading.RLock()
+_PNG_DECODE_CACHE: OrderedDict[bytes, dict[str, object]] = OrderedDict()
 
 
 def _paeth(a: int, b: int, c: int) -> int:
@@ -96,58 +101,114 @@ def read_png_dimensions(png_bytes: bytes) -> tuple[int, int] | None:
     return (info[0], info[1])
 
 
+def _store_png_cache(png_bytes: bytes, entry: dict[str, object]) -> None:
+    with _PNG_CACHE_LOCK:
+        _PNG_DECODE_CACHE[png_bytes] = entry
+        _PNG_DECODE_CACHE.move_to_end(png_bytes)
+        while len(_PNG_DECODE_CACHE) > _PNG_DECODE_CACHE_MAX:
+            _PNG_DECODE_CACHE.popitem(last=False)
+
+
 def parse_png_rgb(
     png_bytes: bytes,
     max_rows: int | None = None,
 ) -> tuple[int, int, bytes] | None:
     """Decode an 8-bit RGB or RGBA PNG into (width, height, rgb_bytes)."""
-    info = _inspect_png(png_bytes)
-    if info is None:
-        return None
-    width, height, color_type, idat_chunks = info
-    rows_needed = height if max_rows is None else max(1, min(height, max_rows))
+    with _PNG_CACHE_LOCK:
+        cached = _PNG_DECODE_CACHE.get(png_bytes)
+        if cached is not None:
+            _PNG_DECODE_CACHE.move_to_end(png_bytes)
+            cw = int(cached["w"])
+            ch = int(cached["h"])
+            drows = int(cached["drows"])
+            target_rows = ch if max_rows is None else max(1, min(ch, max_rows))
+            if drows >= target_rows:
+                snap = cached.get("snap")
+                if isinstance(snap, bytes):
+                    return (cw, ch, snap)
+            # Shallow copy mutable partial state for lock-free resume below
+            state = dict(cached)
+        else:
+            state = None
 
-    if width * height > 200_000:
-        fast_rgb = _decode_png_ffmpeg(png_bytes, width, height)
-        if fast_rgb is not None:
-            return (width, height, fast_rgb)
-
-    bpp = 3 if color_type == 2 else 4
-    stride = width * bpp
-    try:
-        raw = zlib.decompress(b"".join(idat_chunks))
-    except zlib.error:
-        return None
-    if len(raw) < height * (stride + 1):
-        return None
-
-    prev = bytearray(stride)
-    out = bytearray(width * rows_needed * 3)
-    in_pos = 0
-    out_pos = 0
-    for _ in range(rows_needed):
-        ftype = raw[in_pos]
-        in_pos += 1
-        row = bytearray(raw[in_pos : in_pos + stride])
-        in_pos += stride
-        if ftype == 1:
-            for i in range(bpp, stride):
-                row[i] = (row[i] + row[i - bpp]) & 0xFF
-        elif ftype == 2:
-            for i in range(stride):
-                row[i] = (row[i] + prev[i]) & 0xFF
-        elif ftype == 3:
-            for i in range(stride):
-                left = row[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
-        elif ftype == 4:
-            for i in range(stride):
-                left = row[i - bpp] if i >= bpp else 0
-                up = prev[i]
-                up_left = prev[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + _paeth(left, up, up_left)) & 0xFF
-        elif ftype != 0:
+    if state is not None and "raw" in state:
+        width = int(state["w"])
+        height = int(state["h"])
+        rows_needed = height if max_rows is None else max(1, min(height, max_rows))
+        start_row = int(state["drows"])
+        bpp = int(state["bpp"])
+        stride = width * bpp
+        raw = state["raw"]
+        prev = bytearray(state["prev"])  # type: ignore[arg-type]
+        out = bytearray(state["out"])  # type: ignore[arg-type]
+        in_pos = int(state["in_pos"])
+    else:
+        info = _inspect_png(png_bytes)
+        if info is None:
             return None
+        width, height, color_type, idat_chunks = info
+        rows_needed = height if max_rows is None else max(1, min(height, max_rows))
+
+        if width * height > 200_000:
+            fast_rgb = _decode_png_ffmpeg(png_bytes, width, height)
+            if fast_rgb is not None:
+                _store_png_cache(
+                    png_bytes,
+                    {"w": width, "h": height, "drows": height, "snap": fast_rgb},
+                )
+                return (width, height, fast_rgb)
+
+        bpp = 3 if color_type == 2 else 4
+        stride = width * bpp
+        try:
+            raw = zlib.decompress(b"".join(idat_chunks))
+        except zlib.error:
+            return None
+        if len(raw) < height * (stride + 1):
+            return None
+
+        start_row = 0
+        prev = bytearray(stride)
+        out = bytearray(width * height * 3)
+        in_pos = 0
+
+    raw_mv = memoryview(raw)  # type: ignore[arg-type]
+    out_pos = start_row * width * 3
+    mask7f = mask80 = None
+    for _ in range(start_row, rows_needed):
+        ftype = raw[in_pos]  # type: ignore[index]
+        in_pos += 1
+        if ftype == 2 and stride >= 32:
+            if mask7f is None:
+                mask7f = int.from_bytes(b"\x7f" * stride, "little")
+                mask80 = int.from_bytes(b"\x80" * stride, "little")
+            a = int.from_bytes(raw_mv[in_pos : in_pos + stride], "little")
+            b = int.from_bytes(prev, "little")
+            row = bytearray(
+                (((a & mask7f) + (b & mask7f)) ^ ((a ^ b) & mask80)).to_bytes(stride, "little")  # type: ignore[operator]
+            )
+            in_pos += stride
+        else:
+            row = bytearray(raw_mv[in_pos : in_pos + stride])
+            in_pos += stride
+            if ftype == 1:
+                for i in range(bpp, stride):
+                    row[i] = (row[i] + row[i - bpp]) & 0xFF
+            elif ftype == 2:
+                for i in range(stride):
+                    row[i] = (row[i] + prev[i]) & 0xFF
+            elif ftype == 3:
+                for i in range(stride):
+                    left = row[i - bpp] if i >= bpp else 0
+                    row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+            elif ftype == 4:
+                for i in range(stride):
+                    left = row[i - bpp] if i >= bpp else 0
+                    up = prev[i]
+                    up_left = prev[i - bpp] if i >= bpp else 0
+                    row[i] = (row[i] + _paeth(left, up, up_left)) & 0xFF
+            elif ftype != 0:
+                return None
 
         row_end = out_pos + width * 3
         if bpp == 3:
@@ -158,7 +219,29 @@ def parse_png_rgb(
             out[out_pos + 2 : row_end : 3] = row[2::4]
         out_pos = row_end
         prev = row
-    return (width, height, bytes(out))
+
+    snap = bytes(out) if rows_needed >= height else bytes(out[:out_pos])
+    if rows_needed >= height:
+        _store_png_cache(
+            png_bytes,
+            {"w": width, "h": height, "drows": height, "snap": snap},
+        )
+    else:
+        _store_png_cache(
+            png_bytes,
+            {
+                "w": width,
+                "h": height,
+                "drows": rows_needed,
+                "snap": snap,
+                "out": out,
+                "prev": prev,
+                "raw": raw,
+                "in_pos": in_pos,
+                "bpp": bpp,
+            },
+        )
+    return (width, height, snap)
 
 
 def _find_contiguous_chunks(rows: list[int], max_gap: int = 6) -> list[list[int]]:
