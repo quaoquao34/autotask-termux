@@ -13,7 +13,7 @@ import main as app_main
 from autotask.bridge import AndroidShellBridge, BridgeStatus, CommandResult
 from autotask.demo import DemoBridge
 from autotask.engine import AutoTaskEngine
-from autotask.modal_probe import _DIGIT_TEMPLATES_8X12, parse_png_rgb, probe_ig_task_count, probe_ig_web_screen, probe_modal_layout
+from autotask.modal_probe import _DIGIT_TEMPLATES_8X12, parse_png_rgb, probe_ig_chip_unselected, probe_ig_task_count, probe_ig_web_screen, probe_modal_layout
 from autotask.models import EngineConfig, EngineState, EngineStatus, Platform, TaskAction
 from autotask.platforms import find_picker_latest_image, probe_instagram, probe_tiktok, probe_youtube
 from autotask.pr_social import PrSocialScreenType, analyze_pr_social_screen
@@ -368,6 +368,7 @@ def _make_probe_png(
     gray_pair_range: tuple[float, float] | None = None,
     no_slots_banner: bool = False,
     ig_chip_digits: str | None = None,
+    all_tab_selected: bool = False,
 ) -> bytes:
     """Build a compact RGB PNG matching Chrome WebView layout geometry for tests."""
     bg = bytes((255, 255, 255) if light_theme else (10, 12, 16))
@@ -389,9 +390,16 @@ def _make_probe_png(
         hw = max(12, int(w * 0.065))
         chip_y0 = int(h * 0.232)
         chip_y1 = int(h * 0.335)
+        if all_tab_selected:
+            cx_all = int(w * 0.125)
+            ax0 = max(0, cx_all - hw - 2)
+            ax1 = min(w, cx_all + hw + 3)
+            apatch = bytes((11, 17, 19)) * (ax1 - ax0)
+            for y in range(chip_y0, chip_y1):
+                rows[y][ax0 * 3 : ax1 * 3] = apatch
         chip_x0 = max(0, cx - hw - 2)
         chip_x1 = min(w, cx + hw + 3)
-        chip_bg = (11, 17, 19)
+        chip_bg = (255, 255, 255) if all_tab_selected else (11, 17, 19)
         patch = bytes(chip_bg) * (chip_x1 - chip_x0)
         for y in range(chip_y0, chip_y1):
             rows[y][chip_x0 * 3 : chip_x1 * 3] = patch
@@ -410,6 +418,7 @@ def _make_probe_png(
         dig_y0 = logo_y0 + logo_h + max(5, int(h * 0.008))
         total_w = len(ig_chip_digits) * dw + max(0, len(ig_chip_digits) - 1) * dg
         cur_x = cx - total_w // 2
+        dig_rgb = b"\x0b\x11\x13" if all_tab_selected else b"\xff\xff\xff"
         for ch in ig_chip_digits:
             tpl = _DIGIT_TEMPLATES_8X12[ch]
             for py in range(dh):
@@ -423,7 +432,7 @@ def _make_probe_png(
                         continue
                     tx = min(7, int((px + 0.5) * 8 / dw))
                     if tpl[ty][tx] == "#":
-                        rows[y][x * 3 : x * 3 + 3] = b"\xff\xff\xff"
+                        rows[y][x * 3 : x * 3 + 3] = dig_rgb
             cur_x += dw + dg
 
     if link_box_range is not None:
@@ -1708,6 +1717,106 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         engine2._run_loop()
         self.assertEqual(engine2.state.fail_tasks, 3)
         self.assertEqual(engine2.state.status, EngineStatus.PAUSED)
+
+    def test_chrome_partial_xml_not_pr_social_avoids_open_url_spam_and_selects_ig_tab(self) -> None:
+        all_tab_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="105", all_tab_selected=True)
+        ig_list_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="116", all_tab_selected=False)
+        self.assertIsNotNone(probe_ig_chip_unselected(all_tab_png))
+        self.assertIsNone(probe_ig_chip_unselected(ig_list_png))
+
+        start_png = _make_probe_png(720, 1280, light_theme=True, orange_range=(0.902, 0.978))
+        action_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.833, 0.909), link_box_range=(0.552, 0.617)
+        )
+        ig_follow_png = _make_probe_png(720, 1280, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_done_png = _make_probe_png(720, 1280, light_theme=True, gray_pair_range=(0.66, 0.71))
+        next_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.814, 0.890), ig_chip_digits="95"
+        )
+        # Chrome XML without url_bar (e.g. scrolled toolbar) -> analyze_pr_social_screen gives NOT_PR_SOCIAL!
+        partial_chrome_xml = parse_ui_xml(
+            "<hierarchy rotation='0'><node package='com.android.chrome' bounds='[0,0][720,1280]'/></hierarchy>"
+        )
+
+        class _PartialChromeBridge:
+            def __init__(self) -> None:
+                self.screen = "all_list"
+                self.open_url_calls = 0
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return partial_chrome_xml
+
+            def capture_screen_png(self) -> bytes:
+                return {
+                    "all_list": all_tab_png,
+                    "ig_list": ig_list_png,
+                    "start": start_png,
+                    "action": action_png,
+                    "ig_follow": ig_follow_png,
+                    "ig_done": ig_done_png,
+                    "next": next_png,
+                }[self.screen]
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                if self.screen == "all_list" and abs(x - 224) <= 30 and abs(y - 340) <= 50:
+                    self.screen = "ig_list"
+                elif self.screen == "ig_list" and abs(x - 360) <= 30 and abs(y - 772) <= 30:
+                    self.screen = "start"
+                elif self.screen == "start" and abs(x - 360) <= 30 and abs(y - 1203) <= 30:
+                    self.screen = "action"
+                elif self.screen == "action" and abs(x - 260) <= 40 and abs(y - 748) <= 40:
+                    self.screen = "ig_follow"
+                elif self.screen == "ig_follow" and abs(y - 876) <= 40:
+                    self.screen = "ig_done"
+                elif self.screen == "action" and abs(x - 360) <= 30 and abs(y - 1115) <= 30:
+                    self.screen = "next"
+                return True
+
+            def press_back(self) -> bool:
+                if self.screen in ("ig_follow", "ig_done"):
+                    self.screen = "action"
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                self.open_url_calls += 1
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def take_screenshot(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        bridge = _PartialChromeBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        engine = AutoTaskEngine(bridge=bridge, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        engine.check_bridge()
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(bridge.open_url_calls, 0)
+        self.assertEqual(engine.state.ig_remaining_tasks, 95)
 
 
 if __name__ == "__main__":

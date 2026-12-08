@@ -685,3 +685,49 @@ def probe_ig_task_count(png_bytes: bytes) -> int | None:
         digits.append(best_d)
 
     return int("".join(digits))
+
+
+def probe_ig_chip_unselected(png_bytes: bytes) -> tuple[int, int] | None:
+    """Return tap point (cx, cy) on the Instagram chip when 'Tất cả' is active instead (Light theme)."""
+    if probe_ig_task_count(png_bytes) is None:
+        return None
+    info = _inspect_png(png_bytes)
+    if info is None:
+        return None
+    w0, h0, _, _ = info
+    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.40) + 1))
+    if decoded is None:
+        return None
+    w, h, rgb = decoded
+
+    cx_ig = int(w * 0.312)
+    cx_all = int(w * 0.125)
+    hw = max(12, int(w * 0.065))
+    sl, sr = max(0, cx_ig - hw + 6), min(w, cx_ig + hw - 5)
+
+    sat_ys: list[int] = []
+    for y in range(int(h * 0.18), int(h * 0.34)):
+        row = y * w * 3
+        ms = 0
+        for x in range(sl, sr, 2):
+            idx = row + x * 3
+            s = max(rgb[idx], rgb[idx + 1], rgb[idx + 2]) - min(rgb[idx], rgb[idx + 1], rgb[idx + 2])
+            if s > ms:
+                ms = s
+        if ms >= 70:
+            sat_ys.append(y)
+    if not sat_ys:
+        return None
+    chip_cy = (min(sat_ys) + max(sat_ys)) // 2
+
+    def _edge_lum(cx_center: int) -> int:
+        row = chip_cy * w * 3
+        xl = max(0, cx_center - hw)
+        xr = min(w - 1, cx_center + hw)
+        el = (rgb[row + xl * 3] + rgb[row + xl * 3 + 1] + rgb[row + xl * 3 + 2]) // 3
+        er = (rgb[row + xr * 3] + rgb[row + xr * 3 + 1] + rgb[row + xr * 3 + 2]) // 3
+        return (el + er) // 2
+
+    if _edge_lum(cx_all) <= 45 and _edge_lum(cx_ig) >= 215:
+        return (cx_ig, chip_cy)
+    return None
