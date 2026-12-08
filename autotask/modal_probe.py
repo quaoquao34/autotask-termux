@@ -555,7 +555,7 @@ def probe_ig_task_count(png_bytes: bytes) -> int | None:
     w0, h0, _, _ = info
     if w0 < 200 or h0 < 400:
         return None
-    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.40) + 1))
+    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.48) + 1))
     if decoded is None:
         return None
     w, h, rgb = decoded
@@ -570,7 +570,7 @@ def probe_ig_task_count(png_bytes: bytes) -> int | None:
         return None
 
     rows_info: list[tuple[int, int, int, int]] = []
-    for y in range(int(h * 0.18), int(h * 0.36)):
+    for y in range(int(h * 0.18), int(h * 0.46)):
         row = y * w * 3
         el = (rgb[row + x_edge_l * 3] + rgb[row + x_edge_l * 3 + 1] + rgb[row + x_edge_l * 3 + 2]) // 3
         er = (rgb[row + x_edge_r * 3] + rgb[row + x_edge_r * 3 + 1] + rgb[row + x_edge_r * 3 + 2]) // 3
@@ -695,7 +695,7 @@ def probe_ig_chip_unselected(png_bytes: bytes) -> tuple[int, int] | None:
     if info is None:
         return None
     w0, h0, _, _ = info
-    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.40) + 1))
+    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.48) + 1))
     if decoded is None:
         return None
     w, h, rgb = decoded
@@ -706,7 +706,7 @@ def probe_ig_chip_unselected(png_bytes: bytes) -> tuple[int, int] | None:
     sl, sr = max(0, cx_ig - hw + 6), min(w, cx_ig + hw - 5)
 
     sat_ys: list[int] = []
-    for y in range(int(h * 0.18), int(h * 0.34)):
+    for y in range(int(h * 0.18), int(h * 0.44)):
         row = y * w * 3
         ms = 0
         for x in range(sl, sr, 2):
@@ -730,4 +730,69 @@ def probe_ig_chip_unselected(png_bytes: bytes) -> tuple[int, int] | None:
 
     if _edge_lum(cx_all) <= 45 and _edge_lum(cx_ig) >= 215:
         return (cx_ig, chip_cy)
+    return None
+
+
+def probe_active_task_continue_btn(png_bytes: bytes) -> tuple[int, int] | None:
+    """Detect the 'Nhiệm vụ đang làm' banner and return tap point on its white 'Tiếp tục' button."""
+    info = _inspect_png(png_bytes)
+    if info is None or info[0] < 200 or info[1] < 400:
+        return None
+    w0, h0, _, _ = info
+    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.35) + 1))
+    if decoded is None:
+        return None
+    w, h, rgb = decoded
+
+    btn_xs = [int(w * f) for f in (0.77, 0.83, 0.89)]
+    bg_xs = [int(w * f) for f in (0.06, 0.65, 0.945)]
+    hit_ys: list[int] = []
+    for y in range(int(h * 0.19), int(h * 0.31), 2):
+        row = y * w * 3
+        bgs = [(rgb[row + x * 3] + rgb[row + x * 3 + 1] + rgb[row + x * 3 + 2]) // 3 for x in bg_xs]
+        btns = [(rgb[row + x * 3] + rgb[row + x * 3 + 1] + rgb[row + x * 3 + 2]) // 3 for x in btn_xs]
+        if all(v <= 80 for v in bgs) and all(v >= 235 for v in btns):
+            hit_ys.append(y)
+
+    min_h = max(14, int(h * 0.025))
+    max_h = max(90, int(h * 0.075))
+    for y0, y1 in _find_contiguous_chunks(hit_ys):
+        if min_h <= (y1 - y0) <= max_h:
+            return (int(w * 0.833), (y0 + y1) // 2)
+    return None
+
+
+def probe_cancel_confirm_btn(png_bytes: bytes) -> tuple[int, int] | None:
+    """Detect 'Hủy nhiệm vụ này?  Có, hủy' confirmation state and return 'Có, hủy' tap coords."""
+    info = _inspect_png(png_bytes)
+    if info is None or info[0] < 200 or info[1] < 400:
+        return None
+    w0, h0, _, _ = info
+    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.96) + 1))
+    if decoded is None:
+        return None
+    w, h, rgb = decoded
+
+    x_left = int(w * 0.14)
+    x_right = int(w * 0.86)
+    x_step = max(2, w // 120)
+    cols = max(1, (x_right - x_left) // x_step)
+    oys: list[int] = []
+    for y in range(int(h * 0.70), int(h * 0.92), 2):
+        row = y * w * 3
+        hits = 0
+        for x in range(x_left, x_right, x_step):
+            idx = row + x * 3
+            if rgb[idx] > 200 and 50 < rgb[idx + 1] < 150 and rgb[idx + 2] < 50:
+                hits += 1
+        if hits >= max(8, int(cols * 0.55)):
+            oys.append(y)
+    if not oys:
+        return None
+
+    orange_bottom = max(oys)
+    cy_ratio = ((min(oys) + orange_bottom) / 2.0) / h
+    if cy_ratio <= 0.825:
+        target_y = min(int(h * 0.91), orange_bottom + max(25, int(h * 0.045)))
+        return (int(w * 0.697), target_y)
     return None

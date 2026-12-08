@@ -13,7 +13,7 @@ import main as app_main
 from autotask.bridge import AndroidShellBridge, BridgeStatus, CommandResult
 from autotask.demo import DemoBridge
 from autotask.engine import AutoTaskEngine
-from autotask.modal_probe import _DIGIT_TEMPLATES_8X12, parse_png_rgb, probe_ig_chip_unselected, probe_ig_task_count, probe_ig_web_screen, probe_modal_layout
+from autotask.modal_probe import _DIGIT_TEMPLATES_8X12, parse_png_rgb, probe_active_task_continue_btn, probe_cancel_confirm_btn, probe_ig_chip_unselected, probe_ig_task_count, probe_ig_web_screen, probe_modal_layout
 from autotask.models import EngineConfig, EngineState, EngineStatus, Platform, TaskAction
 from autotask.platforms import find_picker_latest_image, probe_instagram, probe_tiktok, probe_youtube
 from autotask.pr_social import PrSocialScreenType, analyze_pr_social_screen
@@ -2047,6 +2047,173 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         self.assertEqual(bridge.screen, "ig_list")
 
         # Cycle 2: immediately runs cleanly on the recovered Instagram tab!
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(engine.state.session_done, 1)
+
+    def test_photo_picker_permissioncontroller_taps_xong_then_cancels_via_banner_and_confirm(self) -> None:
+        # Build synthetic banner PNG ("Nhiệm vụ đang làm" dark bar + white "Tiếp tục" pill at y=0.22..0.28)
+        def _png_with_patch(base_png: bytes, rects: list[tuple[float, float, float, float, tuple[int, int, int]]]) -> bytes:
+            w, h, rgb = parse_png_rgb(base_png)
+            rows = [bytearray(rgb[y * w * 3 : (y + 1) * w * 3]) for y in range(h)]
+            for y0f, y1f, x0f, x1f, col in rects:
+                y0, y1 = int(h * y0f), int(h * y1f)
+                x0, x1 = int(w * x0f), int(w * x1f)
+                patch = bytes(col) * (x1 - x0)
+                for y in range(y0, y1):
+                    rows[y][x0 * 3 : x1 * 3] = patch
+            raw = b"".join(b"\x00" + bytes(r) for r in rows)
+            def _chk(t: bytes, d: bytes) -> bytes:
+                return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + _chk(b"IHDR", ihdr) + _chk(b"IDAT", zlib.compress(raw)) + _chk(b"IEND", b"")
+
+        all_tab_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="62", all_tab_selected=True)
+        banner_png = _png_with_patch(
+            all_tab_png,
+            [
+                (0.22, 0.28, 0.03, 0.97, (34, 29, 25)),
+                (0.23, 0.27, 0.75, 0.93, (252, 252, 252)),
+            ],
+        )
+        confirm_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.76, 0.835), link_box_range=(0.48, 0.56)
+        )
+        self.assertIsNotNone(probe_active_task_continue_btn(banner_png))
+        self.assertIsNone(probe_active_task_continue_btn(all_tab_png))
+        self.assertIsNotNone(probe_cancel_confirm_btn(confirm_png))
+
+        ig_list_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="61", all_tab_selected=False)
+        start_png = _make_probe_png(720, 1280, light_theme=True, orange_range=(0.902, 0.978))
+        action_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.833, 0.909), link_box_range=(0.552, 0.617)
+        )
+        ig_follow_png = _make_probe_png(720, 1280, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_done_png = _make_probe_png(720, 1280, light_theme=True, gray_pair_range=(0.66, 0.71))
+        next_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.814, 0.890), ig_chip_digits="61"
+        )
+        picker_xml = parse_ui_xml(
+            """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.permissioncontroller" bounds="[0,0][720,1280]">
+    <node text="Chọn hình ảnh" bounds="[30,70][350,130]" />
+    <node clickable="true" text="Xong" bounds="[560,70][700,130]" />
+  </node>
+</hierarchy>"""
+        )
+
+        class _PickerCancelFlowBridge:
+            def __init__(self) -> None:
+                self.screen = "action"
+                self.fg = "com.android.chrome"
+                self.steps: list[str] = []
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return self.fg
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return picker_xml if self.fg == "com.android.permissioncontroller" else None
+
+            def capture_screen_png(self) -> bytes:
+                return {
+                    "picker": all_tab_png,
+                    "banner": banner_png,
+                    "all_list": all_tab_png,
+                    "ig_list": ig_list_png,
+                    "start": start_png,
+                    "action": action_png,
+                    "action_stuck": action_png,
+                    "confirm": confirm_png,
+                    "ig_follow": ig_follow_png,
+                    "ig_done": ig_done_png,
+                    "next": next_png,
+                }[self.screen]
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                if self.fg == "com.android.permissioncontroller" and abs(x - 630) <= 40 and abs(y - 100) <= 30:
+                    self.steps.append("xong")
+                    self.fg = "com.android.chrome"
+                    self.screen = "banner"
+                elif self.screen == "banner" and abs(x - 600) <= 50 and abs(y - 320) <= 40:
+                    self.steps.append("tiep_tuc")
+                    self.screen = "action_stuck"
+                elif self.screen == "action_stuck" and abs(x - 204) <= 40 and abs(y - 1221) <= 30:
+                    self.steps.append("huy")
+                    self.screen = "confirm"
+                elif self.screen == "confirm" and abs(x - 501) <= 45 and abs(y - 1120) <= 45:
+                    self.steps.append("co_huy")
+                    self.screen = "all_list"
+                elif self.screen == "all_list" and abs(x - 224) <= 35 and abs(y - 340) <= 50:
+                    self.steps.append("ig_chip")
+                    self.screen = "ig_list"
+                elif self.screen == "ig_list" and abs(x - 360) <= 30 and abs(y - 772) <= 30:
+                    self.screen = "start"
+                elif self.screen == "start" and abs(x - 360) <= 30 and abs(y - 1203) <= 30:
+                    self.screen = "action"
+                elif self.screen == "action" and abs(x - 260) <= 40 and abs(y - 748) <= 40:
+                    self.screen = "ig_follow"
+                elif self.screen == "ig_follow" and abs(y - 876) <= 40:
+                    self.screen = "ig_done"
+                elif self.screen == "action" and abs(x - 360) <= 30 and abs(y - 1115) <= 30:
+                    self.screen = "next"
+                return True
+
+            def press_back(self) -> bool:
+                if self.screen in ("ig_follow", "ig_done"):
+                    self.screen = "action"
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def take_screenshot(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        # Simulate hitting Verify -> Android opens com.android.permissioncontroller
+        bridge = _PickerCancelFlowBridge()
+        orig_tap = bridge.tap
+        def _tap_wrapper(x: int, y: int, jitter: bool = True) -> bool:
+            if bridge.screen == "action" and abs(x - 360) <= 30 and abs(y - 1115) <= 30 and not bridge.steps:
+                bridge.fg = "com.android.permissioncontroller"
+                bridge.screen = "picker"
+                return True
+            return orig_tap(x, y, jitter=jitter)
+        bridge.tap = _tap_wrapper  # type: ignore[method-assign]
+
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        engine = AutoTaskEngine(bridge=bridge, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        engine.check_bridge()
+        engine._chrome_opaque = True
+
+        # Cycle 1 fails fast on picker -> clicks Xong -> Tiếp tục -> Hủy nhiệm vụ -> Có, hủy -> IG tab
+        self.assertFalse(engine.run_single_cycle())
+        self.assertEqual(bridge.steps, ["xong", "tiep_tuc", "huy", "co_huy", "ig_chip"])
+        self.assertEqual(bridge.screen, "ig_list")
+
+        # Cycle 2 runs normally and completes!
         self.assertTrue(engine.run_single_cycle())
         self.assertEqual(engine.state.session_done, 1)
 

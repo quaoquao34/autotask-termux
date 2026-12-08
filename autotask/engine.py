@@ -10,6 +10,8 @@ from typing import Callable
 
 from .bridge import KNOWN_BROWSERS, DeviceBridge
 from .modal_probe import (
+    probe_active_task_continue_btn,
+    probe_cancel_confirm_btn,
     probe_ig_chip_unselected,
     probe_ig_task_count,
     probe_ig_web_screen,
@@ -210,6 +212,10 @@ class AutoTaskEngine:
 
     def _ensure_browser_front(self) -> bool:
         fg = self.bridge.get_foreground_package()
+        if self._is_photo_picker_pkg(fg):
+            if not self._dismiss_photo_picker():
+                return False
+            fg = self.bridge.get_foreground_package()
         if fg and (fg in KNOWN_BROWSERS or "browser" in fg or "chrome" in fg):
             self._detect_browser_package(fg)
             return True
@@ -409,11 +415,171 @@ class AutoTaskEngine:
         self.bridge.tap(sx, sy, jitter=self.config.human_jitter)
         return not self._wait(0.85)
 
+    def _is_photo_picker_pkg(self, fg: str) -> bool:
+        low = (fg or "").lower()
+        return bool(
+            fg in MEDIA_PICKER_PACKAGES
+            or "permissioncontroller" in low
+            or "photopicker" in low
+            or "media.module" in low
+        )
+
+    def _tap_cancel_and_confirm(self) -> bool:
+        """Click 'Hủy nhiệm vụ' on an active modal, then confirm 'Có, hủy'."""
+        has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
+        root = self._dump_ui(fast=True, timeout=2.5)
+        screen = analyze_pr_social_screen(root, self._enabled_platforms()) if root is not None else None
+
+        # Already showing "Hủy nhiệm vụ này?  Có, hủy" confirmation
+        if root is not None:
+            confirm_nodes = find_by_text(root, ("có, hủy", "yes, cancel", "xác nhận hủy"), exact=False)
+            if confirm_nodes:
+                btn = confirm_nodes[0].clickable_target()
+                self._log("INFO", f"Bấm xác nhận 'Có, hủy' ({btn.bounds.cx}, {btn.bounds.cy})")
+                self.bridge.tap(btn.bounds.cx, btn.bounds.cy, jitter=self.config.human_jitter)
+                return not self._wait(0.9)
+        if has_cap:
+            png0 = self._capture_chrome_png()
+            if png0:
+                c_pt0 = probe_cancel_confirm_btn(png0)
+                if c_pt0 is not None:
+                    sx, sy = self._scale_png_point(png0, c_pt0[0], c_pt0[1])
+                    self._log("INFO", f"Bấm xác nhận 'Có, hủy' ({sx}, {sy})")
+                    self.bridge.tap(sx, sy, jitter=self.config.human_jitter)
+                    return not self._wait(0.9)
+
+        tapped_cancel = False
+        if screen is not None and screen.cancel_button is not None:
+            self._log("INFO", "Bấm 'Hủy nhiệm vụ'")
+            self.bridge.tap(
+                screen.cancel_button.bounds.cx,
+                screen.cancel_button.bounds.cy,
+                jitter=self.config.human_jitter,
+            )
+            tapped_cancel = True
+        elif has_cap:
+            png = self._capture_chrome_png()
+            layout, _ = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
+            if layout == "MODAL_ACTION":
+                cx = int(self._screen_w * 0.283)
+                cy = int(
+                    self._screen_h
+                    * (0.954 if (self._screen_h / max(1, self._screen_w)) < 1.95 else 0.915)
+                )
+                self._log("INFO", f"Bấm 'Hủy nhiệm vụ' ({cx}, {cy})")
+                self.bridge.tap(cx, cy, jitter=self.config.human_jitter)
+                tapped_cancel = True
+
+        if not tapped_cancel:
+            return False
+        if self._wait(0.85):
+            return False
+
+        # Second step: tap 'Có, hủy' on confirmation dialog ("Hủy nhiệm vụ này?  Có, hủy")
+        root2 = self._dump_ui(fast=True, timeout=2.5)
+        if root2 is not None:
+            confirm_nodes = find_by_text(root2, ("có, hủy", "yes, cancel", "xác nhận hủy"), exact=False)
+            if confirm_nodes:
+                btn = confirm_nodes[0].clickable_target()
+                self._log("INFO", f"Xác nhận 'Có, hủy' ({btn.bounds.cx}, {btn.bounds.cy})")
+                self.bridge.tap(btn.bounds.cx, btn.bounds.cy, jitter=self.config.human_jitter)
+                return not self._wait(0.9)
+        if has_cap:
+            png2 = self._capture_chrome_png()
+            if png2:
+                c_pt = probe_cancel_confirm_btn(png2)
+                if c_pt is not None:
+                    sx, sy = self._scale_png_point(png2, c_pt[0], c_pt[1])
+                    self._log("INFO", f"Xác nhận 'Có, hủy' ({sx}, {sy})")
+                    self.bridge.tap(sx, sy, jitter=self.config.human_jitter)
+                    return not self._wait(0.9)
+        return True
+
+    def _cancel_stuck_active_task(self) -> bool:
+        """Clear an open 'Đang làm' modal or 'Nhiệm vụ đang làm -> Tiếp tục' banner."""
+        has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
+        root = self._dump_ui(fast=True, timeout=2.5)
+        if root is not None:
+            active_banner = find_by_text(root, ("nhiệm vụ đang làm",), exact=False)
+            if active_banner:
+                cont_btns = [
+                    n.clickable_target()
+                    for n in find_by_text(root, ("tiếp tục", "continue"), exact=True)
+                    if n.bounds.cy < int(self._screen_h * 0.45)
+                ]
+                if cont_btns:
+                    b = cont_btns[0]
+                    self._log("INFO", f"Thấy banner Nhiệm vụ đang làm -> bấm Tiếp tục ({b.bounds.cx}, {b.bounds.cy})")
+                    self.bridge.tap(b.bounds.cx, b.bounds.cy, jitter=self.config.human_jitter)
+                    if self._wait(0.9):
+                        return False
+        elif has_cap:
+            pass
+
+        if has_cap:
+            png = self._capture_chrome_png()
+            if png:
+                c_pt = probe_active_task_continue_btn(png)
+                if c_pt is not None:
+                    sx, sy = self._scale_png_point(png, c_pt[0], c_pt[1])
+                    self._log("INFO", f"Thấy banner Nhiệm vụ đang làm -> bấm Tiếp tục ({sx}, {sy})")
+                    self.bridge.tap(sx, sy, jitter=self.config.human_jitter)
+                    if self._wait(0.9):
+                        return False
+
+        cancelled = self._tap_cancel_and_confirm()
+        self._select_ig_chip_if_all_tab()
+        return cancelled
+
+    def _dismiss_photo_picker(self, cancel_stuck: bool = True) -> bool:
+        """Close accidental Android 'Chọn hình ảnh' picker via 'Xong' and cancel stuck task."""
+        self._log("INFO", "Phát hiện màn hình Chọn hình ảnh -> bấm 'Xong' để thoát")
+        root = self._dump_ui(fast=True, timeout=2.5)
+        tapped = False
+        if root is not None:
+            done_hits = find_by_text(root, ("xong", "done"), exact=True)
+            if not done_hits:
+                done_hits = find_by_text(root, ("hủy", "cancel", "đóng"), exact=True)
+            if done_hits:
+                btn = done_hits[0].clickable_target()
+                self._last_tap_desc = f"picker_done({btn.bounds.cx},{btn.bounds.cy})"
+                self.bridge.tap(btn.bounds.cx, btn.bounds.cy, jitter=False)
+                tapped = True
+        if not tapped:
+            dx = int(self._screen_w * 0.88)
+            dy = int(self._screen_h * 0.08)
+            self._last_tap_desc = f"picker_done({dx},{dy})"
+            self.bridge.tap(dx, dy, jitter=False)
+
+        if self._wait(0.85):
+            return False
+
+        fg2 = self.bridge.get_foreground_package()
+        if self._is_photo_picker_pkg(fg2):
+            self.bridge.press_back()
+            if self._wait(0.6):
+                return False
+            pkg = self._detect_browser_package("")
+            self.bridge.bring_app_to_front(pkg)
+            if self._wait(0.6):
+                return False
+
+        self._chrome_opaque = False
+        self._in_modal_chain = False
+        self._reset_failed_handle()
+        if cancel_stuck:
+            self._cancel_stuck_active_task()
+        return True
+
     def _recover_to_pr_social_ig(
         self, reason: str = "", reset_handle: bool = True, scroll_next: bool = False
     ) -> bool:
         """Re-open pr.social/tasks on Chrome and switch back to the Instagram chip."""
         fg = self.bridge.get_foreground_package()
+        if self._is_photo_picker_pkg(fg):
+            if not self._dismiss_photo_picker(cancel_stuck=True):
+                return False
+            fg = self.bridge.get_foreground_package()
         pkg = self._detect_browser_package(fg)
         if not fg or (fg != pkg and fg not in KNOWN_BROWSERS and "chrome" not in fg and "browser" not in fg):
             self.bridge.bring_app_to_front(pkg)
@@ -692,6 +858,17 @@ class AutoTaskEngine:
             fg = self.bridge.get_foreground_package()
             if fg:
                 last_fg = fg
+            if self._is_photo_picker_pkg(fg):
+                self._dismiss_photo_picker(cancel_stuck=False)
+                self._last_probe_detail = self._format_chrome_diag(
+                    fg=fg,
+                    layout=last_layout,
+                    ig_status=last_ig,
+                    url=last_url,
+                    ui_type=last_ui,
+                    note="Đã bấm Xong đóng Chọn hình ảnh",
+                )
+                return False
             if "android" in fg and fg != "com.android.chrome" and "browser" not in fg:
                 dummy_task = TaskItem(platform=platform, action=TaskAction.FOLLOW)
                 self._handle_link_open_fallback(screen, dummy_task, attempt)
@@ -950,9 +1127,15 @@ class AutoTaskEngine:
             self._log("INFO", "Bấm kiểm tra -> chờ chuyển Nhiệm vụ tiếp theo")
             if self._wait(2.0):
                 return (False, "Đã dừng")
+            fg_o = self.bridge.get_foreground_package()
+            if self._is_photo_picker_pkg(fg_o):
+                return (False, f"Mở nhầm Chọn hình ảnh [fg={fg_o}]")
             last_png: bytes | None = None
             if callable(getattr(self.bridge, "capture_screen_png", None)):
                 for _ in range(3):
+                    fg_o2 = self.bridge.get_foreground_package()
+                    if self._is_photo_picker_pkg(fg_o2):
+                        return (False, f"Mở nhầm Chọn hình ảnh [fg={fg_o2}]")
                     last_png = self._capture_chrome_png()
                     if not last_png:
                         break
@@ -984,6 +1167,9 @@ class AutoTaskEngine:
             for poll in range(3):
                 if self._wait(2.0 if poll == 0 else 1.5):
                     return (False, "Đã dừng")
+                fg_v = self.bridge.get_foreground_package()
+                if self._is_photo_picker_pkg(fg_v):
+                    return (False, f"Mở nhầm Chọn hình ảnh [fg={fg_v}]")
                 root = self._dump_ui(fast=True)
                 if root is None:
                     self._chrome_opaque = True
@@ -1097,6 +1283,10 @@ class AutoTaskEngine:
                     self.state.current_task = task
                 png = self._capture_chrome_png()
                 layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
+                if png and layout == "TASK_LIST" and probe_active_task_continue_btn(png) is not None:
+                    if self._cancel_stuck_active_task():
+                        png = self._capture_chrome_png()
+                        layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
                 if (
                     png
                     and layout == "TASK_LIST"
@@ -1332,6 +1522,18 @@ class AutoTaskEngine:
             self._in_modal_chain = True
             return True
         if not opened:
+            fg_fail = self.bridge.get_foreground_package()
+            if self._is_photo_picker_pkg(fg_fail) or "Chọn hình ảnh" in self._last_probe_detail:
+                self._in_modal_chain = False
+                self._note_failed_handle(task)
+                self._record_result(
+                    task, "FAIL", f"Mở nhầm Chọn hình ảnh {self._last_probe_detail}".strip(), started_at
+                )
+                if self._is_photo_picker_pkg(fg_fail):
+                    self._dismiss_photo_picker(cancel_stuck=True)
+                else:
+                    self._cancel_stuck_active_task()
+                return False
             if chrome_social and callable(getattr(self.bridge, "capture_screen_png", None)):
                 png_err = self._capture_chrome_png()
                 if png_err and probe_ig_web_screen(png_err)[0] != "UNKNOWN":
@@ -1402,6 +1604,13 @@ class AutoTaskEngine:
         self._in_modal_chain = False
         self._note_failed_handle(task)
         self._record_result(task, "FAIL", verify_reason, started_at)
+        fg_fail_v = self.bridge.get_foreground_package()
+        if self._is_photo_picker_pkg(fg_fail_v) or "Chọn hình ảnh" in verify_reason:
+            if self._is_photo_picker_pkg(fg_fail_v):
+                self._dismiss_photo_picker(cancel_stuck=True)
+            else:
+                self._cancel_stuck_active_task()
+            return False
         repeat_fail = self._same_handle_failures >= 2
         self._cancel_modal_if_present(force_skip=repeat_fail, failed_handle=task.handle)
         if chrome_social:
@@ -1650,6 +1859,10 @@ class AutoTaskEngine:
     def _ensure_pr_social_screen(self) -> PrSocialScreen | None:
         self._set_status(EngineStatus.RUNNING, "Đang kiểm tra trang pr.social/tasks...")
         fg = self.bridge.get_foreground_package()
+        if self._is_photo_picker_pkg(fg):
+            if not self._dismiss_photo_picker(cancel_stuck=True):
+                return None
+            fg = self.bridge.get_foreground_package()
         if fg and (fg in KNOWN_BROWSERS or "browser" in fg or "chrome" in fg):
             self._detect_browser_package(fg)
         else:
@@ -2175,19 +2388,10 @@ class AutoTaskEngine:
     ) -> None:
         if not force_skip and self._chrome_opaque:
             return
-        dismissed = False
-        root = self._dump_ui(fast=True, timeout=2.5)
-        screen = analyze_pr_social_screen(root, self._enabled_platforms()) if root is not None else None
-        if screen is not None and screen.cancel_button is not None:
-            self._log("INFO", "Hủy nhiệm vụ lỗi để chuyển task khác")
-            self.bridge.tap(
-                screen.cancel_button.bounds.cx,
-                screen.cancel_button.bounds.cy,
-                jitter=self.config.human_jitter,
-            )
-            self._wait(0.8)
-            dismissed = True
-        elif force_skip:
+        dismissed = self._tap_cancel_and_confirm()
+        if not dismissed and force_skip:
+            root = self._dump_ui(fast=True, timeout=2.5)
+            screen = analyze_pr_social_screen(root, self._enabled_platforms()) if root is not None else None
             if screen is not None and screen.close_button is not None:
                 self.bridge.tap(
                     screen.close_button.bounds.cx,
@@ -2199,17 +2403,7 @@ class AutoTaskEngine:
             elif callable(getattr(self.bridge, "capture_screen_png", None)):
                 png = self._capture_chrome_png()
                 layout, _ = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
-                if layout == "MODAL_ACTION":
-                    cx = int(self._screen_w * 0.283)
-                    cy = int(
-                        self._screen_h
-                        * (0.954 if (self._screen_h / max(1, self._screen_w)) < 1.95 else 0.915)
-                    )
-                    self._log("INFO", f"Hủy nhiệm vụ lỗi (tọa độ {cx}, {cy})")
-                    self.bridge.tap(cx, cy, jitter=self.config.human_jitter)
-                    self._wait(0.8)
-                    dismissed = True
-                elif layout in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS"):
+                if layout in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS"):
                     self.bridge.press_back()
                     self._wait(0.7)
                     dismissed = True
