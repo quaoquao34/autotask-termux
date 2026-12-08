@@ -1818,6 +1818,238 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         self.assertEqual(bridge.open_url_calls, 0)
         self.assertEqual(engine.state.ig_remaining_tasks, 95)
 
+    def test_wrong_pr_social_my_tasks_url_recovers_to_tasks_and_selects_ig_chip(self) -> None:
+        my_tasks_xml = parse_ui_xml(
+            """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][720,1280]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/my-tasks" bounds="[80,40][500,90]" />
+    <node text="Tất cả nhiệm vụ" bounds="[140,600][560,650]" />
+    <node text="0 Đang làm" bounds="[100,450][260,520]" />
+  </node>
+</hierarchy>"""
+        )
+        self.assertEqual(
+            analyze_pr_social_screen(my_tasks_xml, {Platform.INSTAGRAM}).screen_type,
+            PrSocialScreenType.NOT_PR_SOCIAL,
+        )
+
+        all_tab_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="62", all_tab_selected=True)
+        ig_list_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="61", all_tab_selected=False)
+        start_png = _make_probe_png(720, 1280, light_theme=True, orange_range=(0.902, 0.978))
+        action_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.833, 0.909), link_box_range=(0.552, 0.617)
+        )
+        ig_follow_png = _make_probe_png(720, 1280, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_done_png = _make_probe_png(720, 1280, light_theme=True, gray_pair_range=(0.66, 0.71))
+        next_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.814, 0.890), ig_chip_digits="61"
+        )
+        tasks_url_xml = parse_ui_xml(
+            "<hierarchy rotation='0'><node package='com.android.chrome' bounds='[0,0][720,1280]'>"
+            "<node resource-id='com.android.chrome:id/url_bar' text='pr.social/tasks' bounds='[80,40][500,90]'/>"
+            "<node class='android.webkit.WebView' bounds='[0,100][720,1280]'/>"
+            "</node></hierarchy>"
+        )
+
+        class _WrongSubpageBridge:
+            def __init__(self) -> None:
+                self.screen = "my_tasks"
+                self.opened_urls: list[str] = []
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return my_tasks_xml if self.screen == "my_tasks" else tasks_url_xml
+
+            def capture_screen_png(self) -> bytes:
+                return {
+                    "my_tasks": all_tab_png,
+                    "all_list": all_tab_png,
+                    "ig_list": ig_list_png,
+                    "start": start_png,
+                    "action": action_png,
+                    "ig_follow": ig_follow_png,
+                    "ig_done": ig_done_png,
+                    "next": next_png,
+                }[self.screen]
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                if self.screen == "all_list" and abs(x - 224) <= 30 and abs(y - 340) <= 50:
+                    self.screen = "ig_list"
+                elif self.screen == "ig_list" and abs(x - 360) <= 30 and abs(y - 772) <= 30:
+                    self.screen = "start"
+                elif self.screen == "start" and abs(x - 360) <= 30 and abs(y - 1203) <= 30:
+                    self.screen = "action"
+                elif self.screen == "action" and abs(x - 260) <= 40 and abs(y - 748) <= 40:
+                    self.screen = "ig_follow"
+                elif self.screen == "ig_follow" and abs(y - 876) <= 40:
+                    self.screen = "ig_done"
+                elif self.screen == "action" and abs(x - 360) <= 30 and abs(y - 1115) <= 30:
+                    self.screen = "next"
+                return True
+
+            def press_back(self) -> bool:
+                if self.screen in ("ig_follow", "ig_done"):
+                    self.screen = "action"
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, url: str, package: str | None = None) -> bool:
+                self.opened_urls.append(url)
+                if "pr.social/tasks" in url:
+                    self.screen = "all_list"
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def take_screenshot(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        bridge = _WrongSubpageBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        engine = AutoTaskEngine(bridge=bridge, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        engine.check_bridge()
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(bridge.opened_urls, [cfg.tasks_url])
+        self.assertEqual(engine.state.ig_remaining_tasks, 61)
+
+    def test_in_modal_chain_on_next_screen_avoids_start_btn_and_return_fail_recovers(self) -> None:
+        all_tab_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="62", all_tab_selected=True)
+        ig_list_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="61", all_tab_selected=False)
+        start_png = _make_probe_png(720, 1280, light_theme=True, orange_range=(0.902, 0.978))
+        action_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.833, 0.909), link_box_range=(0.552, 0.617)
+        )
+        ig_follow_png = _make_probe_png(720, 1280, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_done_png = _make_probe_png(720, 1280, light_theme=True, gray_pair_range=(0.66, 0.71))
+        next_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.814, 0.890), ig_chip_digits="61"
+        )
+
+        class _ChainAndReturnRecoverBridge:
+            def __init__(self) -> None:
+                self.screen = "next"
+                self.stuck_once = True
+                self.opened_urls: list[str] = []
+                self.start_tapped_on_next = False
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return None
+
+            def capture_screen_png(self) -> bytes:
+                return {
+                    "all_list": all_tab_png,
+                    "ig_list": ig_list_png,
+                    "start": start_png,
+                    "action": action_png,
+                    "ig_follow": ig_follow_png,
+                    "ig_done": ig_done_png,
+                    "next": next_png,
+                }[self.screen]
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                if self.screen == "next":
+                    if abs(x - 360) <= 30 and abs(y - 1203) <= 30:
+                        self.start_tapped_on_next = True
+                    elif abs(x - 360) <= 30 and abs(y - 1091) <= 30:
+                        self.screen = "start"
+                elif self.screen == "all_list" and abs(x - 224) <= 30 and abs(y - 340) <= 50:
+                    self.screen = "ig_list"
+                elif self.screen == "ig_list" and abs(x - 360) <= 30 and abs(y - 772) <= 30:
+                    self.screen = "start"
+                elif self.screen == "start" and abs(x - 360) <= 30 and abs(y - 1203) <= 30:
+                    self.screen = "action"
+                elif self.screen == "action" and abs(x - 260) <= 40 and abs(y - 748) <= 40:
+                    self.screen = "ig_follow"
+                elif self.screen == "ig_follow" and abs(y - 876) <= 40:
+                    self.screen = "ig_done"
+                elif self.screen == "action" and abs(x - 360) <= 30 and abs(y - 1115) <= 30:
+                    self.screen = "next"
+                return True
+
+            def press_back(self) -> bool:
+                if self.screen in ("ig_follow", "ig_done"):
+                    if self.stuck_once:
+                        # Simulate stuck IG tab on first cycle -> triggers _recover_to_pr_social_ig
+                        return True
+                    self.screen = "action"
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, url: str, package: str | None = None) -> bool:
+                self.opened_urls.append(url)
+                if "pr.social/tasks" in url:
+                    self.stuck_once = False
+                    self.screen = "all_list"
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def take_screenshot(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        bridge = _ChainAndReturnRecoverBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        engine = AutoTaskEngine(bridge=bridge, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        engine.check_bridge()
+        engine._chrome_opaque = True
+        engine._in_modal_chain = True
+
+        # Cycle 1: lands on 5_next -> safely taps next_btn (NOT start_btn!), gets stuck returning from IG -> auto-recovers to tasks/IG
+        self.assertFalse(engine.run_single_cycle())
+        self.assertFalse(bridge.start_tapped_on_next)
+        self.assertEqual(bridge.opened_urls, [cfg.tasks_url])
+        self.assertEqual(bridge.screen, "ig_list")
+
+        # Cycle 2: immediately runs cleanly on the recovered Instagram tab!
+        self.assertTrue(engine.run_single_cycle())
+        self.assertEqual(engine.state.session_done, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

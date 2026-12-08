@@ -387,6 +387,60 @@ class AutoTaskEngine:
         self._last_failed_handle = ""
         self._same_handle_failures = 0
 
+    def _is_wrong_pr_social_url(self, url_text: str) -> bool:
+        low = (url_text or "").lower()
+        return "pr.social" in low and any(
+            bad in low
+            for bad in ("/my-tasks", "/dashboard", "/wallet", "/more", "/referrals", "/settings")
+        )
+
+    def _select_ig_chip_if_all_tab(self, png: bytes | None = None) -> bool:
+        if self._primary_enabled_platform() != Platform.INSTAGRAM:
+            return False
+        cur_png = png or self._capture_chrome_png()
+        if not cur_png:
+            return False
+        chip_pt = probe_ig_chip_unselected(cur_png)
+        if chip_pt is None:
+            return False
+        sx, sy = self._scale_png_point(cur_png, chip_pt[0], chip_pt[1])
+        self._last_tap_desc = f"ig_chip({sx},{sy})"
+        self._log("INFO", f"Đang ở tab Tất cả -> bấm chọn tab Instagram ({sx}, {sy})")
+        self.bridge.tap(sx, sy, jitter=self.config.human_jitter)
+        return not self._wait(0.85)
+
+    def _recover_to_pr_social_ig(
+        self, reason: str = "", reset_handle: bool = True, scroll_next: bool = False
+    ) -> bool:
+        """Re-open pr.social/tasks on Chrome and switch back to the Instagram chip."""
+        fg = self.bridge.get_foreground_package()
+        pkg = self._detect_browser_package(fg)
+        if not fg or (fg != pkg and fg not in KNOWN_BROWSERS and "chrome" not in fg and "browser" not in fg):
+            self.bridge.bring_app_to_front(pkg)
+            if self._wait(0.5):
+                return False
+        note = f" ({reason})" if reason else ""
+        self._log("INFO", f"Mở lại {self.config.tasks_url} và chuyển qua tab IG{note}")
+        self._last_open_tasks_at = time.monotonic()
+        self.bridge.open_url(self.config.tasks_url, package=pkg)
+        if self._wait(2.4):
+            return False
+        self._select_ig_chip_if_all_tab()
+        if scroll_next:
+            self.bridge.swipe(
+                self._screen_w // 2,
+                int(self._screen_h * 0.72),
+                self._screen_w // 2,
+                int(self._screen_h * 0.42),
+                320,
+            )
+            if self._wait(0.8):
+                return False
+        self._in_modal_chain = False
+        if reset_handle:
+            self._reset_failed_handle()
+        return True
+
     def _start_xml_modal_and_open_link(self, start_node: UiNode | None = None) -> str:
         """Start an open pr.social modal using XML button bounds when known, then tap link."""
         has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
@@ -559,6 +613,15 @@ class AutoTaskEngine:
         """
         has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
         for _ in range(6):
+            if has_cap:
+                pre_png = self._capture_chrome_png()
+                if pre_png:
+                    pre_lay, pre_cy = self._probe_modal_from_png(pre_png)
+                    if pre_lay == "MODAL_ACTION" and pre_cy is None and probe_ig_task_count(pre_png) is not None:
+                        self._tap_point("next_btn", "Bấm Nhiệm vụ tiếp theo (màn duyệt)")
+                        if self._wait(1.8):
+                            return "STOPPED"
+                        continue
             self._tap_point("start_btn", "Bấm Bắt đầu")
             if self._wait(1.2):
                 return "STOPPED"
@@ -1037,17 +1100,10 @@ class AutoTaskEngine:
                 if (
                     png
                     and layout == "TASK_LIST"
-                    and self._primary_enabled_platform() == Platform.INSTAGRAM
+                    and self._select_ig_chip_if_all_tab(png)
                 ):
-                    chip_pt = probe_ig_chip_unselected(png)
-                    if chip_pt is not None:
-                        sx, sy = self._scale_png_point(png, chip_pt[0], chip_pt[1])
-                        self._log("INFO", f"Đang ở tab Tất cả -> bấm chọn tab Instagram ({sx}, {sy})")
-                        self.bridge.tap(sx, sy, jitter=self.config.human_jitter)
-                        if self._wait(0.85):
-                            return False
-                        png = self._capture_chrome_png()
-                        layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
+                    png = self._capture_chrome_png()
+                    layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
                 ig_count = self._update_ig_remaining_from_png(png)
                 if ig_count is not None and layout != "MODAL_ACTION":
                     if self._is_below_task_quota(ig_count):
@@ -1062,6 +1118,18 @@ class AutoTaskEngine:
                     layout, link_cy = self._skip_consecutive_no_slots(link_cy)
                     if layout == "STOPPED":
                         return False
+                if layout == "MODAL_ACTION" and link_cy is None and ig_count is not None:
+                    # On "Đang duyệt / Nhiệm vụ tiếp theo →" (5_next), avoid tapping 0.940 ("Mở Nhiệm vụ của tôi")
+                    self._tap_point("next_btn", "Bấm Nhiệm vụ tiếp theo (màn duyệt)")
+                    if self._wait(1.8):
+                        return False
+                    png = self._capture_chrome_png()
+                    layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
+                    ig_count = self._update_ig_remaining_from_png(png)
+                    if layout == "MODAL_NO_SLOTS":
+                        layout, link_cy = self._skip_consecutive_no_slots(link_cy)
+                        if layout == "STOPPED":
+                            return False
                 if layout == "MODAL_ACTION":
                     # Already in "Đang làm" state: never tap start_btn onto "Liên kết không hoạt động"
                     self._tap_detected_link(link_cy)
@@ -1096,6 +1164,15 @@ class AutoTaskEngine:
                         self._consecutive_failures = 0
                         return True
             elif screen.screen_type == PrSocialScreenType.TASK_LIST:
+                if (
+                    callable(getattr(self.bridge, "capture_screen_png", None))
+                    and self._select_ig_chip_if_all_tab()
+                ):
+                    refreshed = self._dump_ui(fast=True, timeout=2.5)
+                    if refreshed is not None:
+                        ref_screen = analyze_pr_social_screen(refreshed, self._enabled_platforms())
+                        if ref_screen.screen_type == PrSocialScreenType.TASK_LIST:
+                            screen = ref_screen
                 task = screen.top_card_task or TaskItem(
                     self._primary_enabled_platform(), TaskAction.FOLLOW, handle="@task"
                 )
@@ -1191,6 +1268,17 @@ class AutoTaskEngine:
                 layout, link_cy = self._skip_consecutive_no_slots(link_cy)
                 if layout == "STOPPED":
                     return False
+            if layout == "MODAL_ACTION" and link_cy is None and ig_count is not None:
+                self._tap_point("next_btn", "Bấm Nhiệm vụ tiếp theo (màn duyệt)")
+                if self._wait(1.8):
+                    return False
+                png = self._capture_chrome_png()
+                layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
+                ig_count = self._update_ig_remaining_from_png(png)
+                if layout == "MODAL_NO_SLOTS":
+                    layout, link_cy = self._skip_consecutive_no_slots(link_cy)
+                    if layout == "STOPPED":
+                        return False
             if layout == "MODAL_ACTION":
                 self._tap_detected_link(link_cy)
             elif layout == "MODAL_NO_SLOTS":
@@ -1257,7 +1345,15 @@ class AutoTaskEngine:
             else:
                 fail_msg = "Không mở được app mạng xã hội"
             self._record_result(task, "FAIL", fail_msg, started_at)
-            self._cancel_modal_if_present(force_skip=self._same_handle_failures >= 2, failed_handle=task.handle)
+            repeat_fail = self._same_handle_failures >= 2
+            self._cancel_modal_if_present(force_skip=repeat_fail, failed_handle=task.handle)
+            if chrome_social:
+                wrong_url = self._is_wrong_pr_social_url(self._last_probe_detail)
+                self._recover_to_pr_social_ig(
+                    "lạc trang -> về tasks/IG" if wrong_url else "lỗi mở MXH -> về tasks/IG",
+                    reset_handle=wrong_url or repeat_fail,
+                    scroll_next=repeat_fail and not wrong_url,
+                )
             return False
 
         if chrome_social:
@@ -1266,6 +1362,7 @@ class AutoTaskEngine:
             if not returned:
                 self._in_modal_chain = False
                 self._record_result(task, "FAIL", "Chưa quay lại được tab pr.social", started_at)
+                self._recover_to_pr_social_ig("chưa quay lại được tab pr.social")
                 return False
         else:
             ok, reason = self._perform_social_action(
@@ -1278,7 +1375,14 @@ class AutoTaskEngine:
             self._in_modal_chain = False
             self._note_failed_handle(task)
             self._record_result(task, "FAIL", reason, started_at)
-            self._cancel_modal_if_present(force_skip=self._same_handle_failures >= 2, failed_handle=task.handle)
+            repeat_fail = self._same_handle_failures >= 2
+            self._cancel_modal_if_present(force_skip=repeat_fail, failed_handle=task.handle)
+            if chrome_social:
+                self._recover_to_pr_social_ig(
+                    "lỗi thao tác -> về tasks/IG",
+                    reset_handle=repeat_fail,
+                    scroll_next=repeat_fail,
+                )
             return False
 
         if self._wait(0.3):
@@ -1298,7 +1402,14 @@ class AutoTaskEngine:
         self._in_modal_chain = False
         self._note_failed_handle(task)
         self._record_result(task, "FAIL", verify_reason, started_at)
-        self._cancel_modal_if_present(force_skip=self._same_handle_failures >= 2, failed_handle=task.handle)
+        repeat_fail = self._same_handle_failures >= 2
+        self._cancel_modal_if_present(force_skip=repeat_fail, failed_handle=task.handle)
+        if chrome_social:
+            self._recover_to_pr_social_ig(
+                "lỗi kiểm tra -> về tasks/IG",
+                reset_handle=repeat_fail,
+                scroll_next=repeat_fail,
+            )
         return False
 
     def _run_coords_cycle(self, started_at: float) -> bool:
@@ -1552,6 +1663,15 @@ class AutoTaskEngine:
             return PrSocialScreen(PrSocialScreenType.OPAQUE_WEBVIEW)
         screen = analyze_pr_social_screen(root, self._enabled_platforms())
         if screen.screen_type == PrSocialScreenType.NOT_PR_SOCIAL:
+            if self._is_wrong_pr_social_url(screen.url_bar_text):
+                self._recover_to_pr_social_ig(f"lạc sang {screen.url_bar_text}")
+                root = self._dump_ui(fast=True, timeout=4.5)
+                if root is None and self.config.click_mode == "hybrid":
+                    return PrSocialScreen(PrSocialScreenType.OPAQUE_WEBVIEW)
+                screen = analyze_pr_social_screen(root, self._enabled_platforms())
+                if screen.screen_type == PrSocialScreenType.NOT_PR_SOCIAL and self.config.click_mode == "hybrid":
+                    return PrSocialScreen(PrSocialScreenType.OPAQUE_WEBVIEW)
+                return screen
             fg_now = self.bridge.get_foreground_package() or fg
             is_browser_fg = bool(
                 fg_now and (fg_now in KNOWN_BROWSERS or "browser" in fg_now or "chrome" in fg_now)
@@ -1582,6 +1702,7 @@ class AutoTaskEngine:
                 self.bridge.open_url(self.config.tasks_url, package=pkg)
                 if self._wait(2.5):
                     return None
+                self._select_ig_chip_if_all_tab()
                 root = self._dump_ui(fast=True, timeout=4.5)
                 if root is None and self.config.click_mode == "hybrid":
                     return PrSocialScreen(PrSocialScreenType.OPAQUE_WEBVIEW)

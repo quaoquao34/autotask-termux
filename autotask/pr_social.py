@@ -150,7 +150,13 @@ def _is_captcha_or_login(url_text: str, joined_low: str) -> bool:
 
 
 def _is_pr_social_context(url_text: str, joined_low: str) -> bool:
-    if "pr.social" in url_text.lower():
+    url_low = url_text.lower()
+    if "pr.social" in url_low:
+        if any(
+            bad in url_low
+            for bad in ("/my-tasks", "/dashboard", "/wallet", "/more", "/referrals", "/settings")
+        ):
+            return False
         return True
     markers = (
         "pr.social",
