@@ -280,6 +280,20 @@ class AutoTaskEngine:
         limit = self.config.min_remaining_tasks
         return bool(limit > 0 and count is not None and count <= limit)
 
+    def _pause_if_below_quota(self, layout: str, ig_count: int | None) -> bool:
+        """Pause into WAITING_TASKS if remaining IG tasks <= threshold outside MODAL_ACTION."""
+        if ig_count is None or layout == "MODAL_ACTION":
+            return False
+        if self._is_below_task_quota(ig_count):
+            if layout in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS"):
+                self.bridge.press_back()
+                self._wait(0.7)
+            self._in_modal_chain = False
+            self._enter_waiting_tasks(ig_count)
+            return True
+        self._log_resume_if_waiting(ig_count)
+        return False
+
     def _enter_waiting_tasks(self, count: int) -> None:
         limit = self.config.min_remaining_tasks
         msg = f"IG còn {count} nhiệm vụ (<= {limit}) — tạm ngừng chờ > {limit}..."
@@ -1282,15 +1296,8 @@ class AutoTaskEngine:
                     png = self._capture_chrome_png()
                     layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
                 ig_count = self._update_ig_remaining_from_png(png)
-                if ig_count is not None and layout != "MODAL_ACTION":
-                    if self._is_below_task_quota(ig_count):
-                        if layout in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS"):
-                            self.bridge.press_back()
-                            self._wait(0.7)
-                        self._in_modal_chain = False
-                        self._enter_waiting_tasks(ig_count)
-                        return False
-                    self._log_resume_if_waiting(ig_count)
+                if self._pause_if_below_quota(layout, ig_count):
+                    return False
                 if layout == "MODAL_NO_SLOTS":
                     layout, link_cy = self._skip_consecutive_no_slots(link_cy)
                     if layout == "STOPPED":
@@ -1303,6 +1310,8 @@ class AutoTaskEngine:
                     png = self._capture_chrome_png()
                     layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
                     ig_count = self._update_ig_remaining_from_png(png)
+                    if self._pause_if_below_quota(layout, ig_count):
+                        return False
                     if layout == "MODAL_NO_SLOTS":
                         layout, link_cy = self._skip_consecutive_no_slots(link_cy)
                         if layout == "STOPPED":

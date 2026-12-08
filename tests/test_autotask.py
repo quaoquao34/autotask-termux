@@ -13,7 +13,7 @@ import main as app_main
 from autotask.bridge import AndroidShellBridge, BridgeStatus, CommandResult
 from autotask.demo import DemoBridge
 from autotask.engine import AutoTaskEngine
-from autotask.modal_probe import _DIGIT_TEMPLATES_8X12, parse_png_rgb, probe_active_task_continue_btn, probe_cancel_confirm_btn, probe_ig_chip_unselected, probe_ig_task_count, probe_ig_web_screen, probe_modal_layout
+from autotask.modal_probe import _DIGIT_TEMPLATES_8X12, _THIN_DIGIT_TEMPLATES_8X12, parse_png_rgb, probe_active_task_continue_btn, probe_cancel_confirm_btn, probe_ig_chip_unselected, probe_ig_task_count, probe_ig_web_screen, probe_modal_layout
 from autotask.models import EngineConfig, EngineState, EngineStatus, Platform, TaskAction
 from autotask.platforms import find_picker_latest_image, probe_instagram, probe_tiktok, probe_youtube
 from autotask.pr_social import PrSocialScreenType, analyze_pr_social_screen
@@ -369,6 +369,8 @@ def _make_probe_png(
     no_slots_banner: bool = False,
     ig_chip_digits: str | None = None,
     all_tab_selected: bool = False,
+    ig_header_digits: str | None = None,
+    single_ig_long_title: bool = False,
 ) -> bytes:
     """Build a compact RGB PNG matching Chrome WebView layout geometry for tests."""
     bg = bytes((255, 255, 255) if light_theme else (10, 12, 16))
@@ -382,8 +384,56 @@ def _make_probe_png(
             rows[y][x0 * 3 : x1 * 3] = patch
 
     if light_theme and (orange_range or gray_pill_range):
-        _fill(0.12, 0.25, 0.0, 1.0, (129, 131, 130))
+        _fill(0.12, 0.34, 0.0, 1.0, (129, 131, 130))
         _fill(0.35, 0.99, 0.0, 1.0, (255, 255, 255))
+
+    if ig_header_digits is not None:
+        is_dim = light_theme and bool(orange_range or gray_pill_range)
+        fg_rgb = (16, 18, 22)
+        y0_h = int(h * 0.252)
+        icon_h = max(24, int(h * 0.062))
+        y1_h = min(h, y0_h + icon_h)
+        icon_x0, icon_x1 = int(w * 0.083), int(w * 0.193)
+        sat_rgb = (130, 50, 90) if is_dim else (235, 70, 120)
+        sat_patch = bytes(sat_rgb) * max(1, icon_x1 - icon_x0)
+        for y in range(y0_h, y1_h):
+            rows[y][icon_x0 * 3 : icon_x1 * 3] = sat_patch
+
+        tx0 = max(icon_x1 + 6, int(w * 0.22))
+        tx1 = min(w - 4, tx0 + int(w * (0.40 if single_ig_long_title else 0.17)))
+        ty0 = y0_h + max(2, int(icon_h * 0.08))
+        ty1 = y0_h + max(8, int(icon_h * 0.42))
+        title_patch = bytes(fg_rgb) * max(1, tx1 - tx0)
+        for y in range(ty0, min(y1_h, ty1)):
+            rows[y][tx0 * 3 : tx1 * 3] = title_patch
+
+        dh = max(12, int(h * 0.014))
+        dw = max(8, round(dh * 8 / 12))
+        dg = max(2, round(dw * 0.25))
+        dig_y0 = y0_h + int(icon_h * 0.60)
+        cur_x = tx0
+        dig_b = bytes(fg_rgb)
+        for ch in ig_header_digits:
+            tpl = _THIN_DIGIT_TEMPLATES_8X12[ch]
+            for py in range(dh):
+                y = dig_y0 + py
+                if not (0 <= y < h):
+                    continue
+                ty = min(11, int((py + 0.5) * 12 / dh))
+                for px in range(dw):
+                    x = cur_x + px
+                    if not (0 <= x < w):
+                        continue
+                    tx = min(7, int((px + 0.5) * 8 / dw))
+                    if tpl[ty][tx] == "#":
+                        rows[y][x * 3 : x * 3 + 3] = dig_b
+            cur_x += dw + dg
+        gap_w = max(8, int(w * 0.012))
+        wx0 = cur_x - dg + gap_w
+        wx1 = min(w - 4, wx0 + max(16, int(w * 0.12)))
+        wpatch = bytes(fg_rgb) * max(1, wx1 - wx0)
+        for y in range(dig_y0, min(h, dig_y0 + dh)):
+            rows[y][wx0 * 3 : wx1 * 3] = wpatch
 
     if ig_chip_digits is not None:
         cx = int(w * 0.312)
@@ -2260,6 +2310,127 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         # Cycle 2 runs normally and completes!
         self.assertTrue(engine.run_single_cycle())
         self.assertEqual(engine.state.session_done, 1)
+
+    def test_default_enabled_platforms_instagram_only(self) -> None:
+        cfg = EngineConfig()
+        self.assertTrue(cfg.is_platform_enabled(Platform.INSTAGRAM))
+        self.assertFalse(cfg.is_platform_enabled(Platform.TIKTOK))
+        self.assertFalse(cfg.is_platform_enabled(Platform.YOUTUBE))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = Storage(data_dir=Path(tmpdir))
+            loaded = storage.load_config()
+            self.assertTrue(loaded.is_platform_enabled(Platform.INSTAGRAM))
+            self.assertFalse(loaded.is_platform_enabled(Platform.TIKTOK))
+            self.assertFalse(loaded.is_platform_enabled(Platform.YOUTUBE))
+
+    def test_probe_single_ig_header_layout_and_modal_rejection(self) -> None:
+        for val in ("5", "74", "75", "105"):
+            png_240 = _make_probe_png(240, 480, light_theme=True, ig_header_digits=val)
+            self.assertEqual(probe_ig_task_count(png_240), int(val), f"failed 240x480 header={val}")
+            png_720 = _make_probe_png(720, 1280, light_theme=True, ig_header_digits=val)
+            self.assertEqual(probe_ig_task_count(png_720), int(val), f"failed 720x1280 header={val}")
+            self.assertIsNone(probe_ig_chip_unselected(png_720))
+
+        # Still readable above dimmed "Nhiệm vụ tiếp theo ->" modal
+        next_png = _make_probe_png(
+            720,
+            1280,
+            light_theme=True,
+            orange_range=(0.79, 0.855),
+            ig_header_digits="75",
+        )
+        self.assertEqual(probe_ig_task_count(next_png), 75)
+
+        # Reject modal title ("Theo dõi trên Instagram") that extends past single-word header width
+        modal_png = _make_probe_png(
+            720,
+            1280,
+            light_theme=True,
+            ig_header_digits="74",
+            single_ig_long_title=True,
+        )
+        self.assertIsNone(probe_ig_task_count(modal_png))
+
+    def test_single_ig_next_modal_guard_avoids_my_tasks_and_low_quota_pauses(self) -> None:
+        next_png = _make_probe_png(
+            720,
+            1280,
+            light_theme=True,
+            orange_range=(0.79, 0.855),
+            ig_header_digits="75",
+        )
+        low_list_png = _make_probe_png(
+            720,
+            1280,
+            light_theme=True,
+            ig_header_digits="5",
+        )
+
+        class _SingleIgBridge:
+            def __init__(self) -> None:
+                self.screen = "next"
+                self.taps: list[tuple[int, int]] = []
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "ok", screen_width=720, screen_height=1280)
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return None
+
+            def capture_screen_png(self) -> bytes:
+                return next_png if self.screen == "next" else low_list_png
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                # next_task_btn is at y~1091 (0.852*1280); tapping >1150 would hit "Mở Nhiệm vụ của tôi" (~1203)
+                if self.screen == "next" and 1040 <= y <= 1140:
+                    self.screen = "low_list"
+                return True
+
+            def press_back(self) -> bool:
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def take_screenshot(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        bridge = _SingleIgBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            min_remaining_tasks=5,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        engine = AutoTaskEngine(bridge=bridge, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        engine.check_bridge()
+        engine._chrome_opaque = True
+
+        # Starts on 5_next -> must tap Nhiệm vụ tiếp theo -> (~1091), NEVER "Mở Nhiệm vụ của tôi" (~1203)
+        # Then lands on single-IG list with count=5 (<= 5) -> pauses in WAITING_TASKS without opening a card!
+        self.assertFalse(engine.run_single_cycle())
+        self.assertEqual(len(bridge.taps), 1)
+        self.assertGreater(bridge.taps[0][1], 1030)
+        self.assertLess(bridge.taps[0][1], 1150)
+        self.assertEqual(engine.state.ig_remaining_tasks, 5)
+        self.assertEqual(engine.state.status, EngineStatus.WAITING_TASKS)
 
 
 if __name__ == "__main__":

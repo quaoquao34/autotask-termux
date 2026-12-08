@@ -163,7 +163,7 @@ class EngineConfig:
     enabled_platforms: dict[str, bool] = field(
         default_factory=lambda: {
             Platform.INSTAGRAM.value: True,
-            Platform.TIKTOK.value: True,
+            Platform.TIKTOK.value: False,
             Platform.YOUTUBE.value: False,
         }
     )

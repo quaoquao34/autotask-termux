@@ -543,23 +543,116 @@ def _split_digit_spans(mat: list[list[int]]) -> list[tuple[int, int]]:
     return spans
 
 
-def probe_ig_task_count(png_bytes: bytes) -> int | None:
-    """Read the remaining Instagram task count displayed below the IG platform logo.
+# Regular-weight 8x12 bitmaps for header digits rendered in "<N> nhiệm vụ · @..." (single-IG layout)
+_THIN_DIGIT_TEMPLATES_8X12: dict[str, tuple[str, ...]] = {
+    "0": (
+        "..####..", ".##..##.", "##....##", "##....##", "##....##", "##....##",
+        "##....##", "##....##", "##....##", "##....##", ".##..##.", "..####..",
+    ),
+    "1": (
+        "...###..", ".#####..", "....##..", "....##..", "....##..", "....##..",
+        "....##..", "....##..", "....##..", "....##..", "....##..", "########",
+    ),
+    "2": (
+        ".######.", "##....##", "......##", ".....##.", "....##..", "...##...",
+        "..##....", ".##.....", "##......", "##......", "########", "########",
+    ),
+    "3": (
+        ".######.", "##....##", "......##", "......##", "...####.", "...####.",
+        "......##", "......##", "......##", "##....##", ".######.", "..####..",
+    ),
+    "4": (
+        "....###.", "...####.", "..##.##.", "..##.##.", ".##..##.", ".##..##.",
+        "##...##.", "########", "########", ".....##.", ".....##.", ".....##.",
+    ),
+    "5": (
+        ".#######", ".##.....", ".##.....", ".##.###.", ".#####..", ".....###",
+        "......##", "......##", "......##", "##....##", ".######.", "..####..",
+    ),
+    "6": (
+        "..####..", ".##..##.", "##......", "##......", "##.###..", "##...##.",
+        "##....##", "##....##", "##....##", ".##..##.", "..####..", "........",
+    ),
+    "7": (
+        "########", "......##", ".....##.", ".....##.", "....##..", "....##..",
+        "...##...", "...##...", "..##....", "..##....", ".##.....", ".##.....",
+    ),
+    "8": (
+        "..####..", ".##..##.", "##....##", ".##..##.", "..####..", ".##..##.",
+        "##....##", "##....##", "##....##", "##....##", ".##..##.", "..####..",
+    ),
+    "9": (
+        "..####..", ".##..##.", "##....##", "##....##", "##....##", ".######.",
+        ".....##.", ".....##.", "##...##.", ".##..##.", "..####..", "........",
+    ),
+}
 
-    Works on Light/Dark themes and when uncovered above 'Nhiệm vụ tiếp theo →'.
-    Returns None when the IG chip is obscured or confidence is low.
-    """
-    info = _inspect_png(png_bytes)
-    if info is None:
-        return None
-    w0, h0, _, _ = info
-    if w0 < 200 or h0 < 400:
-        return None
-    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.48) + 1))
-    if decoded is None:
-        return None
-    w, h, rgb = decoded
 
+def _classify_digit_spans(
+    mat: list[list[int]],
+    spans: list[tuple[int, int]],
+    *,
+    min_h: int,
+    max_h_diff: int | None = None,
+    template_sets: tuple[dict[str, tuple[str, ...]], ...] = (_DIGIT_TEMPLATES_8X12,),
+) -> int | None:
+    digits: list[str] = []
+    heights: list[int] = []
+    for sx0, sx1 in spans:
+        sub = [row[sx0 : sx1 + 1] for row in mat]
+        while sub and sum(sub[0]) == 0:
+            sub.pop(0)
+        while sub and sum(sub[-1]) == 0:
+            sub.pop()
+        if not sub or not sub[0]:
+            return None
+        sh, sw2 = len(sub), len(sub[0])
+        if sh < min_h or sw2 < 2:
+            return None
+        heights.append(sh)
+        # Narrow sans-serif '1' fallback
+        if sw2 / sh <= 0.36 and (sum(sum(r) for r in sub) / (sh * sw2)) >= 0.55:
+            digits.append("1")
+            continue
+
+        left_third = max(2, sw2 // 3)
+        mid_lo, mid_hi = int(sh * 0.40), max(int(sh * 0.65), int(sh * 0.40) + 1)
+        low_lo, low_hi = int(sh * 0.50), max(int(sh * 0.85), int(sh * 0.50) + 1)
+        has_lower_left_gap = any(sum(sub[ry][:left_third]) == 0 for ry in range(low_lo, low_hi))
+        mid_span = sw2 - 2 * left_third
+        has_mid_bar = (
+            mid_span >= 2
+            and max(sum(sub[ry][left_third : sw2 - left_third]) for ry in range(mid_lo, mid_hi))
+            >= max(2, mid_span - 1)
+        )
+
+        best_d: str | None = None
+        best_score = -1.0
+        for templates in template_sets:
+            for d, tpl in templates.items():
+                if d == "0" and (has_lower_left_gap or has_mid_bar or (len(spans) > 1 and not digits)):
+                    continue
+                match = 0
+                for ty in range(12):
+                    sy = min(sh - 1, int((ty + 0.5) * sh / 12))
+                    for tx in range(8):
+                        sx = min(sw2 - 1, int((tx + 0.5) * sw2 / 8))
+                        if sub[sy][sx] == (1 if tpl[ty][tx] == "#" else 0):
+                            match += 1
+                score = match / 96.0
+                if score > best_score:
+                    best_score = score
+                    best_d = d
+        if best_d is None or best_score < 0.72:
+            return None
+        digits.append(best_d)
+
+    if max_h_diff is not None and heights and (max(heights) - min(heights)) > max_h_diff:
+        return None
+    return int("".join(digits)) if digits else None
+
+
+def _probe_single_ig_chip_count(rgb: bytes, w: int, h: int) -> int | None:
     cx = int(w * 0.312)
     hw = max(12, int(w * 0.065))
     x_edge_l = max(0, cx - hw)
@@ -634,57 +727,171 @@ def probe_ig_task_count(png_bytes: bytes) -> int | None:
     spans = _split_digit_spans(mat)
     if not spans or len(spans) > 4:
         return None
+    return _classify_digit_spans(mat, spans, min_h=max(6, int(h * 0.008)))
 
-    digits: list[str] = []
-    min_h = max(6, int(h * 0.008))
-    for sx0, sx1 in spans:
-        sub = [row[sx0 : sx1 + 1] for row in mat]
-        while sub and sum(sub[0]) == 0:
-            sub.pop(0)
-        while sub and sum(sub[-1]) == 0:
-            sub.pop()
-        if not sub or not sub[0]:
-            return None
-        sh, sw2 = len(sub), len(sub[0])
-        if sh < min_h or sw2 < 2:
-            return None
-        # Narrow sans-serif '1' fallback
-        if sw2 / sh <= 0.36 and (sum(sum(r) for r in sub) / (sh * sw2)) >= 0.55:
-            digits.append("1")
-            continue
 
-        left_third = max(2, sw2 // 3)
-        mid_lo, mid_hi = int(sh * 0.40), max(int(sh * 0.65), int(sh * 0.40) + 1)
-        low_lo, low_hi = int(sh * 0.50), max(int(sh * 0.85), int(sh * 0.50) + 1)
-        has_lower_left_gap = any(sum(sub[ry][:left_third]) == 0 for ry in range(low_lo, low_hi))
-        mid_span = sw2 - 2 * left_third
-        has_mid_bar = (
-            mid_span >= 2
-            and max(sum(sub[ry][left_third : sw2 - left_third]) for ry in range(mid_lo, mid_hi))
-            >= max(2, mid_span - 1)
-        )
+def _probe_single_ig_header_count(rgb: bytes, w: int, h: int) -> int | None:
+    """Fallback for single-platform IG layout ('Instagram / <N> nhiệm vụ · @...')."""
+    xl, xr = int(w * 0.06), int(w * 0.24)
+    min_sat_cols = max(12, int(w * 0.02))
+    sat_ys: list[int] = []
+    max_sat_x = 0
+    for y in range(int(h * 0.18), int(h * 0.42)):
+        row = y * w * 3
+        cnt = 0
+        rx = 0
+        for x in range(xl, xr):
+            idx = row + x * 3
+            r, g, b = rgb[idx], rgb[idx + 1], rgb[idx + 2]
+            if max(r, g, b) - min(r, g, b) >= 65:
+                cnt += 1
+                if x > rx:
+                    rx = x
+        if cnt >= min_sat_cols:
+            sat_ys.append(y)
+            if rx > max_sat_x:
+                max_sat_x = rx
+    if not sat_ys:
+        return None
 
-        best_d: str | None = None
-        best_score = -1.0
-        for d, tpl in _DIGIT_TEMPLATES_8X12.items():
-            if d == "0" and (has_lower_left_gap or has_mid_bar or (len(spans) > 1 and not digits)):
-                continue
-            match = 0
-            for ty in range(12):
-                sy = min(sh - 1, int((ty + 0.5) * sh / 12))
-                for tx in range(8):
-                    sx = min(sw2 - 1, int((tx + 0.5) * sw2 / 8))
-                    if sub[sy][sx] == (1 if tpl[ty][tx] == "#" else 0):
-                        match += 1
-            score = match / 96.0
-            if score > best_score:
-                best_score = score
-                best_d = d
-        if best_d is None or best_score < 0.72:
-            return None
-        digits.append(best_d)
+    y_top, y_bot = sat_ys[0], sat_ys[-1]
+    icon_h = y_bot - y_top + 1
+    if not (int(h * 0.045) <= icon_h <= int(h * 0.085)):
+        return None
 
-    return int("".join(digits))
+    text_x0 = max(max_sat_x + 4, int(w * 0.20))
+    bg_x = min(w - 1, int(w * 0.88))
+
+    # Header card title is a single word ("Instagram") unlike modals ("Theo dõi trên Instagram")
+    title_cols = 0
+    far_title_cols = 0
+    title_split_x = min(w - 1, text_x0 + int(w * 0.24))
+    title_end_x = min(w - 1, text_x0 + int(w * 0.45))
+    title_y_end = y_top + int(icon_h * 0.48)
+    for x in range(text_x0, title_end_x):
+        hit = False
+        for y in range(y_top, title_y_end):
+            row = y * w * 3
+            bi = row + bg_x * 3
+            bg = (rgb[bi] + rgb[bi + 1] + rgb[bi + 2]) // 3
+            idx = row + x * 3
+            lum = (rgb[idx] + rgb[idx + 1] + rgb[idx + 2]) // 3
+            if bg - lum >= 45:
+                hit = True
+                break
+        if hit:
+            if x < title_split_x:
+                title_cols += 1
+            else:
+                far_title_cols += 1
+    if title_cols < max(40, int(w * 0.055)) or far_title_cols > max(4, int(w * 0.01)):
+        return None
+
+    y_scan_lo = y_top + int(icon_h * 0.45)
+    y_scan_hi = min(h - 1, y_bot + int(h * 0.015))
+    text_x1 = min(int(w * 0.72), text_x0 + int(w * 0.22))
+    rows_info: list[tuple[int, int, int]] = []
+    for y in range(y_scan_lo, y_scan_hi + 1):
+        row = y * w * 3
+        bi = row + bg_x * 3
+        bg = (rgb[bi] + rgb[bi + 1] + rgb[bi + 2]) // 3
+        md = 0
+        for x in range(text_x0, text_x1):
+            idx = row + x * 3
+            lum = (rgb[idx] + rgb[idx + 1] + rgb[idx + 2]) // 3
+            d = bg - lum
+            if d > md:
+                md = d
+        rows_info.append((y, bg, md))
+
+    active = [item for item in rows_info if item[2] > 28]
+    chunks: list[list[tuple[int, int, int]]] = []
+    for item in active:
+        if not chunks or item[0] - chunks[-1][-1][0] > 2:
+            chunks.append([item])
+        else:
+            chunks[-1].append(item)
+    if not chunks:
+        return None
+
+    target_y = y_top + int(icon_h * 0.72)
+    nc = min(chunks, key=lambda c: abs(((c[0][0] + c[-1][0]) // 2) - target_y))
+    ya, yb = nc[0][0], nc[-1][0]
+    nh = yb - ya + 1
+    if not (max(10, int(h * 0.009)) <= nh <= max(20, int(h * 0.024))):
+        return None
+    bg_med = sorted(r[1] for r in nc)[len(nc) // 2]
+    max_c = max(r[2] for r in nc)
+    if max_c < 38:
+        return None
+    thresh = max(28, int(max_c * 0.45))
+
+    xa = text_x0
+    xb = min(w - 1, text_x0 + int(w * 0.30))
+    mat = [
+        [
+            1
+            if (bg_med - ((rgb[(y * w + x) * 3] + rgb[(y * w + x) * 3 + 1] + rgb[(y * w + x) * 3 + 2]) // 3))
+            >= thresh
+            else 0
+            for x in range(xa, xb + 1)
+        ]
+        for y in range(ya, yb + 1)
+    ]
+
+    col_sums = [sum(mat[r][c] for r in range(len(mat))) for c in range(len(mat[0]))]
+    c_start = next((c for c, s in enumerate(col_sums) if s > 0), len(col_sums))
+    min_gap = max(5, int(w * 0.007))
+    zero_run = 0
+    num_end: int | None = None
+    for c in range(c_start, len(col_sums)):
+        if col_sums[c] == 0:
+            zero_run += 1
+            if zero_run >= min_gap:
+                num_end = c - zero_run + 1
+                break
+        else:
+            zero_run = 0
+    if num_end is None or num_end <= c_start:
+        return None
+    # Verify "nhiệm vụ" word glyphs follow the space gap
+    if sum(col_sums[num_end + min_gap :]) < 10:
+        return None
+
+    num_mat = [r[c_start:num_end] for r in mat]
+    spans = _split_digit_spans(num_mat)
+    if not spans or len(spans) > 4:
+        return None
+    return _classify_digit_spans(
+        num_mat,
+        spans,
+        min_h=max(10, int(h * 0.010)),
+        max_h_diff=max(2, int(h * 0.002)),
+        template_sets=(_THIN_DIGIT_TEMPLATES_8X12, _DIGIT_TEMPLATES_8X12),
+    )
+
+
+def probe_ig_task_count(png_bytes: bytes) -> int | None:
+    """Read the remaining Instagram task count from either multi-platform chip or single-IG header.
+
+    Works on Light/Dark themes and when uncovered above 'Nhiệm vụ tiếp theo →'.
+    Returns None when the IG counter is obscured or confidence is low.
+    """
+    info = _inspect_png(png_bytes)
+    if info is None:
+        return None
+    w0, h0, _, _ = info
+    if w0 < 200 or h0 < 400:
+        return None
+    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.48) + 1))
+    if decoded is None:
+        return None
+    w, h, rgb = decoded
+
+    chip_count = _probe_single_ig_chip_count(rgb, w, h)
+    if chip_count is not None:
+        return chip_count
+    return _probe_single_ig_header_count(rgb, w, h)
 
 
 def probe_ig_chip_unselected(png_bytes: bytes) -> tuple[int, int] | None:
