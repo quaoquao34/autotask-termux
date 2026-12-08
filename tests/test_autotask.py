@@ -13,7 +13,7 @@ import main as app_main
 from autotask.bridge import AndroidShellBridge, BridgeStatus, CommandResult
 from autotask.demo import DemoBridge
 from autotask.engine import AutoTaskEngine
-from autotask.modal_probe import _DIGIT_TEMPLATES_8X12, _THIN_DIGIT_TEMPLATES_8X12, parse_png_rgb, probe_active_task_continue_btn, probe_cancel_confirm_btn, probe_ig_chip_unselected, probe_ig_task_count, probe_ig_web_screen, probe_modal_is_like_task, probe_modal_layout
+from autotask.modal_probe import _DIGIT_TEMPLATES_8X12, _THIN_DIGIT_TEMPLATES_8X12, parse_png_rgb, probe_active_task_continue_btn, probe_cancel_confirm_btn, probe_ig_chip_unselected, probe_ig_task_count, probe_ig_web_screen, probe_modal_is_like_task, probe_modal_layout, probe_photo_picker_screen
 from autotask.models import EngineConfig, EngineState, EngineStatus, Platform, TaskAction
 from autotask.platforms import find_picker_latest_image, probe_instagram, probe_tiktok, probe_youtube
 from autotask.pr_social import PrSocialScreenType, analyze_pr_social_screen
@@ -372,6 +372,7 @@ def _make_probe_png(
     ig_header_digits: str | None = None,
     single_ig_long_title: bool = False,
     modal_task_kind: str | None = None,
+    chrome_photo_picker: bool = False,
 ) -> bytes:
     """Build a compact RGB PNG matching Chrome WebView layout geometry for tests."""
     bg = bytes((255, 255, 255) if light_theme else (10, 12, 16))
@@ -539,6 +540,10 @@ def _make_probe_png(
         else:
             _fill((y0_m + int(icon_h_m * 0.04)) / h, (y0_m + int(icon_h_m * 0.32)) / h, tx0_m / w, 0.68, fg_t)
             _fill((y0_m + int(icon_h_m * 0.68)) / h, (y0_m + int(icon_h_m * 0.96)) / h, tx0_m / w, 0.56, fg_t)
+    if chrome_photo_picker:
+        _fill(0.0, 0.99, 0.0, 1.0, (255, 255, 255))
+        _fill(0.14, 0.25, 0.02, 0.32, (170, 170, 170))
+        _fill(0.14, 0.25, 0.35, 0.65, (170, 170, 170))
 
     raw = b"".join(b"\x00" + bytes(r) for r in rows)
 
@@ -2642,6 +2647,233 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         self.assertFalse(eng_ui.run_single_cycle())
         # Tapped close X (~650, 467), NEVER start_btn (360, 1177)
         self.assertTrue(all(y < 1000 for _, y in ui_bridge.taps))
+
+    def test_probe_photo_picker_screen_and_chrome_picker_dismissed(self) -> None:
+        picker_png = _make_probe_png(720, 1280, light_theme=True, chrome_photo_picker=True)
+        list_png = _make_probe_png(720, 1280, light_theme=True, ig_header_digits="4")
+        self.assertTrue(probe_photo_picker_screen(picker_png))
+        self.assertFalse(probe_photo_picker_screen(list_png))
+
+        picker_xml = parse_ui_xml("""<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][720,1280]">
+    <node text="Chọn hình ảnh" bounds="[30,45][350,95]" />
+    <node text="Camera" bounds="[60,260][180,295]" />
+    <node text="Duyệt qua" bounds="[290,260][430,295]" />
+  </node>
+</hierarchy>""")
+
+        class _ChromePickerBridge:
+            def __init__(self, with_xml: bool) -> None:
+                self.with_xml = with_xml
+                self.picker_open = True
+                self.backs = 0
+                self.taps: list[tuple[int, int]] = []
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "ok", screen_width=720, screen_height=1280)
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                if self.with_xml and self.picker_open:
+                    return picker_xml
+                return None
+
+            def capture_screen_png(self) -> bytes:
+                return picker_png if self.picker_open else list_png
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                return True
+
+            def press_back(self) -> bool:
+                self.backs += 1
+                self.picker_open = False
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        for with_xml in (True, False):
+            br = _ChromePickerBridge(with_xml=with_xml)
+            cfg = EngineConfig(
+                backend="su",
+                click_mode="hybrid",
+                social_target="chrome",
+                action_delay_min=0.01,
+                action_delay_max=0.02,
+                toast_enabled=False,
+                human_jitter=False,
+            )
+            eng = AutoTaskEngine(bridge=br, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+            eng.check_bridge()
+            screen = eng._ensure_pr_social_screen()
+            self.assertGreaterEqual(br.backs, 1)
+            self.assertFalse(br.picker_open)
+            self.assertEqual(br.taps, [])
+            self.assertIsNotNone(screen)
+
+    def test_under_5_default_quota_reloads_and_resumes_immediately(self) -> None:
+        low4_png = _make_probe_png(720, 1280, light_theme=True, ig_header_digits="4")
+        reloaded12_png = _make_probe_png(720, 1280, light_theme=True, ig_header_digits="12")
+        start_png = _make_probe_png(720, 1280, light_theme=True, orange_range=(0.902, 0.978))
+        action_png = _make_probe_png(
+            720, 1280, light_theme=True, orange_range=(0.833, 0.909), link_box_range=(0.552, 0.617)
+        )
+        next_png = _make_probe_png(720, 1280, light_theme=True, orange_range=(0.814, 0.890))
+        ig_follow_png = _make_probe_png(720, 1280, light_theme=True, blue_btn_range=(0.66, 0.71))
+        ig_done_png = _make_probe_png(720, 1280, light_theme=True, gray_pair_range=(0.66, 0.71))
+
+        class _ReloadResumeBridge:
+            def __init__(self) -> None:
+                self.screen = "low4"
+                self.swipes = 0
+                self.taps: list[tuple[int, int]] = []
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "ok", screen_width=720, screen_height=1280)
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return None
+
+            def capture_screen_png(self) -> bytes:
+                return {
+                    "low4": low4_png,
+                    "reloaded12": reloaded12_png,
+                    "start": start_png,
+                    "action": action_png,
+                    "next": next_png,
+                    "ig_follow": ig_follow_png,
+                    "ig_done": ig_done_png,
+                }[self.screen]
+
+            def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> bool:
+                self.swipes += 1
+                if self.screen == "low4":
+                    self.screen = "reloaded12"
+                return True
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                if self.screen == "reloaded12" and abs(x - 360) <= 20 and abs(y - 772) <= 20:
+                    self.screen = "start"
+                elif self.screen == "start" and abs(x - 360) <= 20 and abs(y - 1203) <= 20:
+                    self.screen = "action"
+                elif self.screen == "action" and abs(x - 260) <= 20 and abs(y - 748) <= 25:
+                    self.screen = "ig_follow"
+                elif self.screen == "ig_follow" and abs(y - 876) <= 30:
+                    self.screen = "ig_done"
+                elif self.screen == "action" and abs(x - 360) <= 20 and abs(y - 1115) <= 20:
+                    self.screen = "next"
+                return True
+
+            def press_back(self) -> bool:
+                if self.screen in ("ig_follow", "ig_done"):
+                    self.screen = "action"
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        br = _ReloadResumeBridge()
+        # Default min_remaining_tasks == 4 -> triggers reload at 4 (< 5) and resumes immediately on 12!
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        self.assertEqual(cfg.min_remaining_tasks, 4)
+        eng = AutoTaskEngine(bridge=br, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        eng.check_bridge()
+        eng._chrome_opaque = True
+
+        self.assertTrue(eng.run_single_cycle())
+        self.assertEqual(br.swipes, 1)
+        self.assertEqual(eng.state.ig_remaining_tasks, 12)
+        self.assertEqual(eng.state.session_done, 1)
+
+    def test_empty_task_list_never_taps_start_or_link_btn(self) -> None:
+        empty_list_png = _make_probe_png(720, 1280, light_theme=True, ig_header_digits="6")
+
+        class _EmptyListBridge:
+            def __init__(self) -> None:
+                self.taps: list[tuple[int, int]] = []
+                self.swipes = 0
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "ok", screen_width=720, screen_height=1280)
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return None
+
+            def capture_screen_png(self) -> bytes:
+                return empty_list_png
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                return True
+
+            def press_back(self) -> bool:
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                self.swipes += 1
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        br = _EmptyListBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        eng = AutoTaskEngine(bridge=br, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        eng.check_bridge()
+        eng._chrome_opaque = True
+
+        self.assertFalse(eng.run_single_cycle())
+        # May tap task_card (~772) trying to open top card, NEVER start_btn (~1203 Của tôi) or link_btn (~260, 748)!
+        self.assertGreaterEqual(br.swipes, 1)
+        self.assertTrue(all(abs(y - 1203) > 30 and abs(x - 260) > 20 for x, y in br.taps))
 
 
 if __name__ == "__main__":

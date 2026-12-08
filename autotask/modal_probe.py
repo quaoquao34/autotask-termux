@@ -1117,3 +1117,43 @@ def probe_modal_is_like_task(png_bytes: bytes) -> bool:
     mid_w = sum(glyph_rows[q : len(glyph_rows) - q]) / max(1, len(glyph_rows) - 2 * q)
     bot_w = sum(glyph_rows[-q:]) / q
     return bool(bot_w >= top_w * 1.6 and bot_w >= mid_w * 1.6 and bot_w >= max(6, int(w * 0.012)))
+
+
+def probe_photo_picker_screen(png_bytes: bytes) -> bool:
+    """Detect Android/Chrome 'Chọn hình ảnh' sheet ([Camera] [Duyệt qua] over blank white body)."""
+    info = _inspect_png(png_bytes)
+    if info is None or info[0] < 200 or info[1] < 400:
+        return False
+    w0, h0, _, _ = info
+    decoded = parse_png_rgb(png_bytes, max_rows=min(h0, int(h0 * 0.88) + 1))
+    if decoded is None:
+        return False
+    w, h, rgb = decoded
+
+    gray_hits = 0
+    for yf in (0.15, 0.23):
+        row = int(h * yf) * w * 3
+        for xf in (0.06, 0.10, 0.26, 0.30, 0.38, 0.42, 0.58, 0.62):
+            idx = row + int(w * xf) * 3
+            r, g, b = rgb[idx], rgb[idx + 1], rgb[idx + 2]
+            if 150 <= r <= 190 and 150 <= g <= 190 and 150 <= b <= 190 and (max(r, g, b) - min(r, g, b)) <= 10:
+                gray_hits += 1
+    if gray_hits < 12:
+        return False
+
+    gap_x = int(w * 0.335)
+    for yf in (0.15, 0.19, 0.23):
+        idx = (int(h * yf) * w + gap_x) * 3
+        if not (rgb[idx] >= 245 and rgb[idx + 1] >= 245 and rgb[idx + 2] >= 245):
+            return False
+
+    bot_white = 0
+    bot_total = 0
+    for y in range(int(h * 0.45), int(h * 0.85), max(4, h // 40)):
+        row = y * w * 3
+        for xf in (0.15, 0.35, 0.55, 0.75, 0.90):
+            idx = row + int(w * xf) * 3
+            bot_total += 1
+            if rgb[idx] >= 248 and rgb[idx + 1] >= 248 and rgb[idx + 2] >= 248:
+                bot_white += 1
+    return bot_total > 0 and bot_white >= int(bot_total * 0.95)

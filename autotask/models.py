@@ -177,7 +177,7 @@ class EngineConfig:
     toast_enabled: bool = True
     human_jitter: bool = True
     max_tasks_per_run: int = 0  # 0 = unlimited
-    min_remaining_tasks: int = 5  # pause & wait when IG remaining count <= N (0 = disabled)
+    min_remaining_tasks: int = 4  # reload & wait when IG remaining count <= N (default 4 = < 5)
     max_consecutive_failures: int = 0  # 0 = keep running on errors for inspection
     tap_points: dict[str, list[float]] = field(default_factory=_default_tap_points)
 

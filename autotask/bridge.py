@@ -246,7 +246,9 @@ class AndroidShellBridge:
     def open_url(self, url: str, package: str | None = None) -> bool:
         quoted_url = shlex.quote(url)
         if package:
-            cmd = f"am start -a android.intent.action.VIEW -d {quoted_url} {shlex.quote(package)} >/dev/null 2>&1"
+            qpkg = shlex.quote(package)
+            app_extra = f" --es com.android.browser.application_id {qpkg}" if "pr.social" in url else ""
+            cmd = f"am start -a android.intent.action.VIEW{app_extra} -d {quoted_url} {qpkg} >/dev/null 2>&1"
         else:
             cmd = f"am start -a android.intent.action.VIEW -d {quoted_url} >/dev/null 2>&1"
         res = self.run_shell(cmd, timeout=8.0)

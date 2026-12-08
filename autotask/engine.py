@@ -17,6 +17,7 @@ from .modal_probe import (
     probe_ig_web_screen,
     probe_modal_is_like_task,
     probe_modal_layout,
+    probe_photo_picker_screen,
     read_png_dimensions,
 )
 from .models import (
@@ -285,19 +286,43 @@ class AutoTaskEngine:
         limit = self.config.min_remaining_tasks
         return bool(limit > 0 and count is not None and count <= limit)
 
-    def _pause_if_below_quota(self, layout: str, ig_count: int | None) -> bool:
-        """Pause into WAITING_TASKS if remaining IG tasks <= threshold outside MODAL_ACTION."""
+    def _pause_if_below_quota(
+        self, layout: str, ig_count: int | None, *, reload_if_low: bool = True
+    ) -> tuple[bool, bytes | None]:
+        """Reload when remaining IG tasks <= threshold (< 5 by default); pause in WAITING_TASKS if still low."""
         if ig_count is None or layout == "MODAL_ACTION":
-            return False
+            return (False, None)
+        limit = self.config.min_remaining_tasks
         if self._is_below_task_quota(ig_count):
             if layout in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS"):
                 self.bridge.press_back()
                 self._wait(0.7)
+            reloaded_png: bytes | None = None
+            if reload_if_low:
+                self._log(
+                    "WARN",
+                    f"IG còn {ig_count} nhiệm vụ (<= {limit}) — đang reload trang tìm nhiệm vụ mới...",
+                )
+                self._refresh_pr_social_list()
+                reloaded_png = self._capture_chrome_png() if callable(getattr(self.bridge, "capture_screen_png", None)) else None
+                if reloaded_png:
+                    new_count = self._update_ig_remaining_from_png(reloaded_png)
+                    if new_count is not None and new_count > limit:
+                        self._log(
+                            "OK",
+                            f"Sau reload thấy {new_count} nhiệm vụ IG (> {limit}) -> làm tiếp như thường!",
+                            toast=True,
+                        )
+                        self._waiting_reason = ""
+                        self._wait_polls = 0
+                        return (False, reloaded_png)
+                    if new_count is not None:
+                        ig_count = new_count
             self._in_modal_chain = False
             self._enter_waiting_tasks(ig_count)
-            return True
+            return (True, reloaded_png)
         self._log_resume_if_waiting(ig_count)
-        return False
+        return (False, None)
 
     def _is_like_modal_png(self, png_bytes: bytes | None) -> bool:
         return bool(png_bytes and probe_modal_is_like_task(png_bytes))
@@ -344,11 +369,14 @@ class AutoTaskEngine:
                 f"IG còn {count} nhiệm vụ — tiếp tục làm...",
             )
 
-    def _refresh_pr_social_list(self) -> None:
+    def _refresh_pr_social_list(self, use_open_url: bool = False) -> None:
         if not self._ensure_browser_front():
             return
-        png = self._capture_chrome_png()
+        png = self._capture_chrome_png() if callable(getattr(self.bridge, "capture_screen_png", None)) else None
         if png:
+            if probe_photo_picker_screen(png):
+                self._dismiss_photo_picker(cancel_stuck=True)
+                return
             layout, _ = self._probe_modal_from_png(png)
             if layout in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS"):
                 self.bridge.press_back()
@@ -356,12 +384,20 @@ class AutoTaskEngine:
                     return
         self.bridge.swipe(
             self._screen_w // 2,
-            int(self._screen_h * 0.40),
+            int(self._screen_h * 0.24),
             self._screen_w // 2,
-            int(self._screen_h * 0.78),
-            350,
+            int(self._screen_h * 0.88),
+            450,
         )
-        self._wait(1.8)
+        if self._wait(2.4):
+            return
+        if use_open_url:
+            pkg = self._detect_browser_package(self.bridge.get_foreground_package())
+            self._last_open_tasks_at = time.monotonic()
+            self.bridge.open_url(self.config.tasks_url, package=pkg)
+            if self._wait(2.4):
+                return
+            self._select_ig_chip_if_all_tab()
 
     def _should_use_chrome_social(self, platform: Platform) -> bool:
         mode = (self.config.social_target or "auto").lower()
@@ -467,6 +503,24 @@ class AutoTaskEngine:
             or "photopicker" in low
             or "media.module" in low
         )
+
+    def _is_photo_picker_ui(self, root: UiNode | None) -> bool:
+        if root is None:
+            return False
+        joined = " ".join(n.combined_label.lower() for n in root.walk() if n.combined_label)
+        return bool(
+            ("chọn hình ảnh" in joined or "choose an image" in joined)
+            and ("camera" in joined or "duyệt qua" in joined or "browse" in joined)
+        )
+
+    def _is_photo_picker_active(
+        self, fg: str = "", root: UiNode | None = None, png: bytes | None = None
+    ) -> bool:
+        if self._is_photo_picker_pkg(fg):
+            return True
+        if root is not None and self._is_photo_picker_ui(root):
+            return True
+        return bool(png and probe_photo_picker_screen(png))
 
     def _tap_cancel_and_confirm(self) -> bool:
         """Click 'Hủy nhiệm vụ' on an active modal, then confirm 'Có, hủy'."""
@@ -584,7 +638,8 @@ class AutoTaskEngine:
             return False
 
         fg2 = self.bridge.get_foreground_package()
-        if self._is_photo_picker_pkg(fg2):
+        png2 = self._capture_chrome_png() if callable(getattr(self.bridge, "capture_screen_png", None)) else None
+        if self._is_photo_picker_active(fg2, png=png2):
             self.bridge.press_back()
             if self._wait(0.7):
                 return False
@@ -607,7 +662,9 @@ class AutoTaskEngine:
     ) -> bool:
         """Re-open pr.social/tasks on Chrome and switch back to the Instagram chip."""
         fg = self.bridge.get_foreground_package()
-        if self._is_photo_picker_pkg(fg):
+        has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
+        png_chk = self._capture_chrome_png() if has_cap else None
+        if self._is_photo_picker_active(fg, png=png_chk):
             if not self._dismiss_photo_picker(cancel_stuck=True):
                 return False
             fg = self.bridge.get_foreground_package()
@@ -738,10 +795,22 @@ class AutoTaskEngine:
             if self._wait(0.85):
                 return "STOPPED"
             png_card = self._capture_chrome_png() if has_cap else None
+            if png_card and probe_photo_picker_screen(png_card):
+                self._dismiss_photo_picker(cancel_stuck=True)
+                return "SKIP"
             if self._is_like_modal_png(png_card):
                 self._dismiss_like_modal()
                 self._enter_like_waiting_pause()
                 return "SKIPPED_LIKE"
+            if png_card:
+                card_lay, card_cy = self._probe_modal_from_png(png_card)
+                if card_lay == "TASK_LIST":
+                    return "SKIP"
+                if card_lay == "MODAL_ACTION":
+                    self._tap_detected_link(card_cy)
+                    return "LINK_TAPPED"
+                if card_lay not in ("MODAL_START", "MODAL_COUNTDOWN"):
+                    return "SKIP"
             self._tap_point("start_btn", "Bấm Bắt đầu")
             return "STOPPED" if self._wait(1.2) else "STARTED"
         return "SKIP"
@@ -849,15 +918,18 @@ class AutoTaskEngine:
         return ("MODAL_NO_SLOTS", param)
 
     def _start_modal_and_open_link(self) -> str:
-        """Click Bắt đầu, safely handle countdown, 'Đã hết chỗ', or Like modal, then open social link.
+        """Click Bắt đầu, safely handle countdown, 'Đã hết chỗ', Like, or missing modal, then open social link.
 
-        Returns 'LINK_TAPPED' | 'SKIPPED_NO_SLOTS' | 'SKIPPED_LIKE' | 'STOPPED'.
+        Returns 'LINK_TAPPED' | 'SKIPPED_NO_SLOTS' | 'SKIPPED_LIKE' | 'SKIPPED_LOW_QUOTA' | 'NO_MODAL' | 'STOPPED'.
         """
         has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
-        for _ in range(6):
+        for attempt in range(6):
             if has_cap:
                 pre_png = self._capture_chrome_png()
                 if pre_png:
+                    if probe_photo_picker_screen(pre_png):
+                        self._dismiss_photo_picker(cancel_stuck=True)
+                        return "NO_MODAL"
                     if self._is_like_modal_png(pre_png):
                         self._dismiss_like_modal()
                         return "SKIPPED_LIKE"
@@ -867,6 +939,16 @@ class AutoTaskEngine:
                         if self._wait(1.8):
                             return "STOPPED"
                         continue
+                    if pre_lay == "TASK_LIST":
+                        ig_cnt = self._update_ig_remaining_from_png(pre_png)
+                        if self._is_below_task_quota(ig_cnt):
+                            return "SKIPPED_LOW_QUOTA"
+                        if attempt == 0:
+                            self._tap_point("task_card", "Thử bấm lại thẻ nhiệm vụ đầu")
+                            if self._wait(0.85):
+                                return "STOPPED"
+                            continue
+                        return "NO_MODAL"
             self._tap_point("start_btn", "Bấm Bắt đầu")
             if self._wait(1.2):
                 return "STOPPED"
@@ -875,6 +957,9 @@ class AutoTaskEngine:
                 return "LINK_TAPPED"
 
             post_png = self._capture_chrome_png()
+            if post_png and probe_photo_picker_screen(post_png):
+                self._dismiss_photo_picker(cancel_stuck=True)
+                return "NO_MODAL"
             if self._is_like_modal_png(post_png):
                 self._dismiss_like_modal()
                 return "SKIPPED_LIKE"
@@ -911,6 +996,10 @@ class AutoTaskEngine:
                 if self._wait(0.6):
                     return "STOPPED"
                 continue
+            if layout in ("TASK_LIST", "UNKNOWN"):
+                if attempt == 0:
+                    continue
+                return "NO_MODAL"
             self._tap_point("link_btn", "Bấm link mở app")
             return "LINK_TAPPED"
 
@@ -962,6 +1051,17 @@ class AutoTaskEngine:
 
             png = self._capture_chrome_png()
             if png:
+                if probe_photo_picker_screen(png):
+                    self._dismiss_photo_picker(cancel_stuck=False)
+                    self._last_probe_detail = self._format_chrome_diag(
+                        fg=fg or last_fg,
+                        layout=last_layout,
+                        ig_status=last_ig,
+                        url=last_url,
+                        ui_type=last_ui,
+                        note="Đã bấm Quay về đóng Chọn hình ảnh",
+                    )
+                    return False
                 ig_status, ig_pt = self._probe_ig_web_from_png(png)
                 last_ig = ig_status
                 if ig_status in ("FOLLOW_BTN", "ALREADY_FOLLOWING"):
@@ -1382,6 +1482,9 @@ class AutoTaskEngine:
                 with self._lock:
                     self.state.current_task = task
                 png = self._capture_chrome_png()
+                if png and probe_photo_picker_screen(png):
+                    self._dismiss_photo_picker(cancel_stuck=True)
+                    return False
                 layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
                 if png and layout == "TASK_LIST" and probe_active_task_continue_btn(png) is not None:
                     if self._cancel_stuck_active_task():
@@ -1395,8 +1498,20 @@ class AutoTaskEngine:
                     png = self._capture_chrome_png()
                     layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
                 ig_count = self._update_ig_remaining_from_png(png)
-                if self._pause_if_below_quota(layout, ig_count):
+                paused, reloaded_png = self._pause_if_below_quota(layout, ig_count)
+                if paused:
                     return False
+                if reloaded_png is not None:
+                    png = reloaded_png
+                    layout, link_cy = self._probe_modal_from_png(png)
+                    if layout == "TASK_LIST" and probe_active_task_continue_btn(png) is not None:
+                        if self._cancel_stuck_active_task():
+                            png = self._capture_chrome_png()
+                            layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
+                    if layout == "TASK_LIST" and self._select_ig_chip_if_all_tab(png):
+                        png = self._capture_chrome_png()
+                        layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
+                    ig_count = self._update_ig_remaining_from_png(png)
                 if self._is_like_modal_png(png):
                     self._dismiss_like_modal()
                     return True
@@ -1412,10 +1527,18 @@ class AutoTaskEngine:
                     if self._wait(1.8):
                         return False
                     png = self._capture_chrome_png()
+                    if png and probe_photo_picker_screen(png):
+                        self._dismiss_photo_picker(cancel_stuck=True)
+                        return False
                     layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
                     ig_count = self._update_ig_remaining_from_png(png)
-                    if self._pause_if_below_quota(layout, ig_count):
+                    paused2, reloaded_png2 = self._pause_if_below_quota(layout, ig_count)
+                    if paused2:
                         return False
+                    if reloaded_png2 is not None:
+                        png = reloaded_png2
+                        layout, link_cy = self._probe_modal_from_png(png)
+                        ig_count = self._update_ig_remaining_from_png(png)
                     if self._is_like_modal_png(png):
                         self._dismiss_like_modal()
                         return True
@@ -1441,6 +1564,12 @@ class AutoTaskEngine:
                     if res in ("SKIPPED_NO_SLOTS", "SKIPPED_LIKE"):
                         self._consecutive_failures = 0
                         return True
+                    if res == "SKIPPED_LOW_QUOTA":
+                        paused_k, _ = self._pause_if_below_quota("TASK_LIST", ig_count)
+                        return not paused_k
+                    if res == "NO_MODAL":
+                        self._refresh_pr_social_list()
+                        return False
                 elif layout == "MODAL_START":
                     res = self._start_modal_and_open_link()
                     if res == "STOPPED":
@@ -1448,6 +1577,12 @@ class AutoTaskEngine:
                     if res in ("SKIPPED_NO_SLOTS", "SKIPPED_LIKE"):
                         self._consecutive_failures = 0
                         return True
+                    if res == "SKIPPED_LOW_QUOTA":
+                        paused_k, _ = self._pause_if_below_quota("TASK_LIST", ig_count)
+                        return not paused_k
+                    if res == "NO_MODAL":
+                        self._refresh_pr_social_list()
+                        return False
                 else:
                     self._tap_point("task_card", "Bấm thẻ nhiệm vụ đầu")
                     if self._wait(0.85):
@@ -1457,6 +1592,13 @@ class AutoTaskEngine:
                         return False
                     if res == "SKIPPED_LIKE":
                         self._enter_like_waiting_pause()
+                        return False
+                    if res == "SKIPPED_LOW_QUOTA":
+                        paused_k, _ = self._pause_if_below_quota("TASK_LIST", self.state.ig_remaining_tasks)
+                        return not paused_k
+                    if res == "NO_MODAL":
+                        self._log("INFO", "Không thấy nhiệm vụ mở ra — đang reload trang pr.social/tasks...")
+                        self._refresh_pr_social_list()
                         return False
                     if res == "SKIPPED_NO_SLOTS":
                         self._consecutive_failures = 0
@@ -1566,10 +1708,18 @@ class AutoTaskEngine:
             with self._lock:
                 self.state.current_task = task
             png = self._capture_chrome_png()
+            if png and probe_photo_picker_screen(png):
+                self._dismiss_photo_picker(cancel_stuck=True)
+                return False
             layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
             ig_count = self._update_ig_remaining_from_png(png)
-            if self._pause_if_below_quota(layout, ig_count):
+            paused, reloaded_png = self._pause_if_below_quota(layout, ig_count)
+            if paused:
                 return False
+            if reloaded_png is not None:
+                png = reloaded_png
+                layout, link_cy = self._probe_modal_from_png(png)
+                ig_count = self._update_ig_remaining_from_png(png)
             if self._is_like_modal_png(png):
                 self._dismiss_like_modal()
                 return True
@@ -1584,10 +1734,18 @@ class AutoTaskEngine:
                 if self._wait(1.8):
                     return False
                 png = self._capture_chrome_png()
+                if png and probe_photo_picker_screen(png):
+                    self._dismiss_photo_picker(cancel_stuck=True)
+                    return False
                 layout, link_cy = self._probe_modal_from_png(png) if png else ("UNKNOWN", None)
                 ig_count = self._update_ig_remaining_from_png(png)
-                if self._pause_if_below_quota(layout, ig_count):
+                paused2, reloaded_png2 = self._pause_if_below_quota(layout, ig_count)
+                if paused2:
                     return False
+                if reloaded_png2 is not None:
+                    png = reloaded_png2
+                    layout, link_cy = self._probe_modal_from_png(png)
+                    ig_count = self._update_ig_remaining_from_png(png)
                 if self._is_like_modal_png(png):
                     self._dismiss_like_modal()
                     return True
@@ -1612,6 +1770,13 @@ class AutoTaskEngine:
                 if res in ("SKIPPED_NO_SLOTS", "SKIPPED_LIKE"):
                     self._consecutive_failures = 0
                     return True
+                if res == "SKIPPED_LOW_QUOTA":
+                    paused_k, _ = self._pause_if_below_quota("TASK_LIST", self.state.ig_remaining_tasks)
+                    return not paused_k
+                if res == "NO_MODAL":
+                    self._in_modal_chain = False
+                    self._refresh_pr_social_list()
+                    return False
             elif layout == "TASK_LIST":
                 self._tap_point("task_card", "Bấm thẻ nhiệm vụ đầu")
                 if self._wait(0.85):
@@ -1621,6 +1786,13 @@ class AutoTaskEngine:
                     return False
                 if res == "SKIPPED_LIKE":
                     self._enter_like_waiting_pause()
+                    return False
+                if res == "SKIPPED_LOW_QUOTA":
+                    paused_k, _ = self._pause_if_below_quota("TASK_LIST", self.state.ig_remaining_tasks)
+                    return not paused_k
+                if res == "NO_MODAL":
+                    self._in_modal_chain = False
+                    self._refresh_pr_social_list()
                     return False
                 if res == "SKIPPED_NO_SLOTS":
                     self._consecutive_failures = 0
@@ -1632,6 +1804,13 @@ class AutoTaskEngine:
                 if res in ("SKIPPED_NO_SLOTS", "SKIPPED_LIKE"):
                     self._consecutive_failures = 0
                     return True
+                if res == "SKIPPED_LOW_QUOTA":
+                    paused_k, _ = self._pause_if_below_quota("TASK_LIST", self.state.ig_remaining_tasks)
+                    return not paused_k
+                if res == "NO_MODAL":
+                    self._in_modal_chain = False
+                    self._refresh_pr_social_list()
+                    return False
 
         if task is None:
             return False
@@ -1947,11 +2126,12 @@ class AutoTaskEngine:
 
                 if self.state.status == EngineStatus.WAITING_TASKS:
                     self._consecutive_failures = 0
-                    if self._wait(10.0):
+                    if self._wait(5.0):
                         break
                     self._wait_polls += 1
-                    if self._wait_polls % 2 == 0:
-                        self._refresh_pr_social_list()
+                    self._refresh_pr_social_list(
+                        use_open_url=(self._wait_polls >= 4 and self._wait_polls % 4 == 0)
+                    )
                     continue
 
                 if not ok:
@@ -2020,7 +2200,14 @@ class AutoTaskEngine:
             if self._wait(0.7):
                 return None
 
+        has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
         root = self._dump_ui(fast=True, timeout=4.5)
+        if self._is_photo_picker_ui(root) or (
+            has_cap and probe_photo_picker_screen(self._capture_chrome_png() or b"")
+        ):
+            if not self._dismiss_photo_picker(cancel_stuck=True):
+                return None
+            root = self._dump_ui(fast=True, timeout=4.5)
         if root is None and self.config.click_mode == "hybrid":
             return PrSocialScreen(PrSocialScreenType.OPAQUE_WEBVIEW)
         screen = analyze_pr_social_screen(root, self._enabled_platforms())
@@ -2042,6 +2229,10 @@ class AutoTaskEngine:
             if self.config.click_mode == "hybrid" and is_browser_fg and has_cap:
                 png = self._capture_chrome_png()
                 if png:
+                    if probe_photo_picker_screen(png):
+                        if not self._dismiss_photo_picker(cancel_stuck=True):
+                            return None
+                        return PrSocialScreen(PrSocialScreenType.OPAQUE_WEBVIEW)
                     cnt = probe_ig_task_count(png)
                     layout, _ = self._probe_modal_from_png(png)
                     if cnt is not None or layout in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS", "MODAL_ACTION"):
@@ -2078,6 +2269,10 @@ class AutoTaskEngine:
             ):
                 png2 = self._capture_chrome_png()
                 if png2:
+                    if probe_photo_picker_screen(png2):
+                        if not self._dismiss_photo_picker(cancel_stuck=True):
+                            return None
+                        return PrSocialScreen(PrSocialScreenType.OPAQUE_WEBVIEW)
                     cnt2 = probe_ig_task_count(png2)
                     lay2, _ = self._probe_modal_from_png(png2)
                     if cnt2 is not None or lay2 in ("MODAL_START", "MODAL_COUNTDOWN", "MODAL_NO_SLOTS", "MODAL_ACTION"):
