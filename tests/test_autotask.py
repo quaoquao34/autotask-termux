@@ -1569,6 +1569,146 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         self.assertGreaterEqual(engine.state.session_done, 2)
         self.assertEqual(engine.state.ig_remaining_tasks, 8)
 
+    def test_probe_ig_task_count_handles_9_and_95(self) -> None:
+        for val in ("9", "95", "99"):
+            png_720 = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits=val)
+            self.assertEqual(probe_ig_task_count(png_720), int(val), f"failed for 720x1280 val={val}")
+            next_png = _make_probe_png(
+                720,
+                1280,
+                light_theme=True,
+                orange_range=(0.814, 0.890),
+                ig_chip_digits=val,
+            )
+            self.assertEqual(probe_ig_task_count(next_png), int(val), f"failed on 5_next val={val}")
+
+    def test_nonstop_failures_keep_running_log_diag_and_skip_stuck_handle(self) -> None:
+        action_png = _make_probe_png(
+            720,
+            1280,
+            light_theme=True,
+            orange_range=(0.833, 0.909),
+            link_box_range=(0.552, 0.617),
+        )
+        stuck_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node package="com.android.chrome" bounds="[0,0][720,1280]">
+    <node resource-id="com.android.chrome:id/url_bar" text="pr.social/tasks" bounds="[80,40][500,90]" />
+    <node text="Theo dõi trên Instagram" bounds="[140,420][560,465]" />
+    <node text="Đang làm" bounds="[140,475][260,510]" />
+    <node text="@meet.qingdao" bounds="[280,475][480,510]" />
+    <node text="Mở trang cá nhân và theo dõi" bounds="[140,610][560,655]" />
+    <node clickable="true" text="www.instagram...." bounds="[70,680][560,760]" />
+    <node clickable="true" text="Kiểm tra lượt theo dõi của tôi" bounds="[50,1060][670,1160]" />
+    <node clickable="true" text="Hủy nhiệm vụ" bounds="[90,1205][320,1235]" />
+  </node>
+</hierarchy>"""
+
+        class _AlwaysFailDiagBridge:
+            def __init__(self) -> None:
+                self.swipes = 0
+                self.cancel_taps = 0
+                self.cycles = 0
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return parse_ui_xml(stuck_xml)
+
+            def capture_screen_png(self) -> bytes:
+                return action_png
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                if abs(x - 205) <= 45 and abs(y - 1220) <= 30:
+                    self.cancel_taps += 1
+                return True
+
+            def press_back(self) -> bool:
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                self.swipes += 1
+                return True
+
+            def open_url(self, *args, **kwargs) -> bool:
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def take_screenshot(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        bridge = _AlwaysFailDiagBridge()
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            max_consecutive_failures=0,
+            load_timeout_sec=0.05,
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+        engine_ref: list[AutoTaskEngine] = []
+
+        def _stop_after_7(_: float) -> None:
+            eng = engine_ref[0]
+            if eng.state.fail_tasks >= 7:
+                eng.stop()
+
+        engine = AutoTaskEngine(bridge=bridge, config=cfg, state=EngineState(), sleep_fn=_stop_after_7)
+        engine_ref.append(engine)
+        engine.check_bridge()
+        engine._stop_event.clear()
+        engine.state.status = EngineStatus.RUNNING
+        engine._run_loop()
+
+        self.assertGreaterEqual(engine.state.fail_tasks, 7)
+        self.assertGreaterEqual(bridge.cancel_taps, 2)
+        self.assertGreaterEqual(bridge.swipes, 1)
+        err_msgs = [e.message for e in engine.state.logs if e.level == "ERR"]
+        self.assertTrue(any("fg=com.android.chrome" in m and "url=pr.social/tasks" in m for m in err_msgs))
+
+        # Verify explicit max_consecutive_failures > 0 pauses cleanly when requested
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = Storage(data_dir=Path(tmpdir))
+            cfg_limited = EngineConfig(max_consecutive_failures=3, load_timeout_sec=0.05, toast_enabled=False)
+            storage.save_config(cfg_limited)
+            self.assertEqual(storage.load_config().max_consecutive_failures, 3)
+
+        engine2 = AutoTaskEngine(
+            bridge=_AlwaysFailDiagBridge(),
+            config=EngineConfig(
+                backend="su",
+                click_mode="hybrid",
+                social_target="chrome",
+                max_consecutive_failures=3,
+                load_timeout_sec=0.05,
+                toast_enabled=False,
+                human_jitter=False,
+            ),
+            state=EngineState(),
+            sleep_fn=lambda _: None,
+        )
+        engine2.check_bridge()
+        engine2._stop_event.clear()
+        engine2.state.status = EngineStatus.RUNNING
+        engine2._run_loop()
+        self.assertEqual(engine2.state.fail_tasks, 3)
+        self.assertEqual(engine2.state.status, EngineStatus.PAUSED)
+
 
 if __name__ == "__main__":
     unittest.main()

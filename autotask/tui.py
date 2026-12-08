@@ -317,7 +317,7 @@ class AutoTaskTUI:
     def _handle_settings_tab_key(
         self, stdscr: curses.window, key: int, styles: dict[str, int]
     ) -> bool:
-        items_count = 14 + len(TAP_POINT_ORDER)
+        items_count = 15 + len(TAP_POINT_ORDER)
         if key in (curses.KEY_DOWN, ord("j")):
             self.setting_index = (self.setting_index + 1) % items_count
         elif key in (curses.KEY_UP, ord("k")):
@@ -421,8 +421,10 @@ class AutoTaskTUI:
             cfg.max_tasks_per_run = max(0, cfg.max_tasks_per_run + (5 * delta))
         elif idx == 13:
             cfg.min_remaining_tasks = max(0, cfg.min_remaining_tasks + delta)
-        elif 14 <= idx < 14 + len(TAP_POINT_ORDER):
-            point_key = TAP_POINT_ORDER[idx - 14]
+        elif idx == 14:
+            cfg.max_consecutive_failures = max(0, cfg.max_consecutive_failures + delta)
+        elif 15 <= idx < 15 + len(TAP_POINT_ORDER):
+            point_key = TAP_POINT_ORDER[idx - 15]
             sw = self.state.screen_width or 720
             sh = self.state.screen_height or 1610
             px, py = cfg.resolve_tap_point(point_key, sw, sh)
@@ -758,6 +760,7 @@ class AutoTaskTUI:
             ("Thông báo Termux Toast", "BẬT" if cfg.toast_enabled else "TẮT"),
             ("Giới hạn task / phiên", "Không giới hạn" if cfg.max_tasks_per_run == 0 else f"{cfg.max_tasks_per_run} task"),
             ("Ngừng khi IG còn <=", "Tắt (0)" if cfg.min_remaining_tasks == 0 else f"{cfg.min_remaining_tasks} task"),
+            ("Dừng sau lỗi liên tiếp", "Tắt (Chạy tiếp)" if cfg.max_consecutive_failures == 0 else f"{cfg.max_consecutive_failures} lỗi"),
         ]
         for key in TAP_POINT_ORDER:
             px, py = cfg.resolve_tap_point(key, sw, sh)

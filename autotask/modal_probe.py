@@ -500,8 +500,8 @@ _DIGIT_TEMPLATES_8X12: dict[str, tuple[str, ...]] = {
         ".######.", "###..###", "##...###", "###..###", ".######.", "...##...",
     ),
     "9": (
-        "..###...", ".######.", "###..##.", "##...##.", "##...###", "########",
-        "########", ".###.###", "##...##.", "###.###.", ".#####..", "..###...",
+        "..####..", ".######.", "###..###", "###..###", "###..###", "########",
+        ".#######", ".....###", "##...###", "###..###", ".######.", "..####..",
     ),
 }
 
@@ -653,9 +653,22 @@ def probe_ig_task_count(png_bytes: bytes) -> int | None:
             digits.append("1")
             continue
 
+        left_third = max(2, sw2 // 3)
+        mid_lo, mid_hi = int(sh * 0.40), max(int(sh * 0.65), int(sh * 0.40) + 1)
+        low_lo, low_hi = int(sh * 0.50), max(int(sh * 0.85), int(sh * 0.50) + 1)
+        has_lower_left_gap = any(sum(sub[ry][:left_third]) == 0 for ry in range(low_lo, low_hi))
+        mid_span = sw2 - 2 * left_third
+        has_mid_bar = (
+            mid_span >= 2
+            and max(sum(sub[ry][left_third : sw2 - left_third]) for ry in range(mid_lo, mid_hi))
+            >= max(2, mid_span - 1)
+        )
+
         best_d: str | None = None
         best_score = -1.0
         for d, tpl in _DIGIT_TEMPLATES_8X12.items():
+            if d == "0" and (has_lower_left_gap or has_mid_bar or (len(spans) > 1 and not digits)):
+                continue
             match = 0
             for ty in range(12):
                 sy = min(sh - 1, int((ty + 0.5) * sh / 12))

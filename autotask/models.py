@@ -178,6 +178,7 @@ class EngineConfig:
     human_jitter: bool = True
     max_tasks_per_run: int = 0  # 0 = unlimited
     min_remaining_tasks: int = 5  # pause & wait when IG remaining count <= N (0 = disabled)
+    max_consecutive_failures: int = 0  # 0 = keep running on errors for inspection
     tap_points: dict[str, list[float]] = field(default_factory=_default_tap_points)
 
     def resolve_tap_point(self, name: str, screen_w: int, screen_h: int) -> tuple[int, int]:
@@ -270,6 +271,11 @@ class EngineConfig:
         if "min_remaining_tasks" in raw:
             try:
                 cfg.min_remaining_tasks = max(0, int(raw["min_remaining_tasks"]))
+            except (TypeError, ValueError):
+                pass
+        if "max_consecutive_failures" in raw:
+            try:
+                cfg.max_consecutive_failures = max(0, int(raw["max_consecutive_failures"]))
             except (TypeError, ValueError):
                 pass
         return cfg

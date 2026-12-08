@@ -79,6 +79,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Tạm ngừng khi số nhiệm vụ IG còn lại <= N (mặc định 5, đặt 0 để tắt)",
     )
     parser.add_argument(
+        "--max-fails",
+        type=int,
+        default=None,
+        help="Tạm dừng sau N lỗi liên tiếp (mặc định 0 = không tự ngừng để theo dõi lỗi)",
+    )
+    parser.add_argument(
         "--data-dir",
         type=Path,
         default=None,
@@ -161,6 +167,9 @@ def main(argv: list[str] | None = None) -> int:
         storage.save_config(config)
     if args.min_tasks is not None:
         config.min_remaining_tasks = max(0, args.min_tasks)
+        storage.save_config(config)
+    if args.max_fails is not None:
+        config.max_consecutive_failures = max(0, args.max_fails)
         storage.save_config(config)
 
     state = EngineState()
