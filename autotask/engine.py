@@ -532,37 +532,24 @@ class AutoTaskEngine:
         return cancelled
 
     def _dismiss_photo_picker(self, cancel_stuck: bool = True) -> bool:
-        """Close accidental Android 'Chọn hình ảnh' picker via 'Xong' and cancel stuck task."""
-        self._log("INFO", "Phát hiện màn hình Chọn hình ảnh -> bấm 'Xong' để thoát")
-        root = self._dump_ui(fast=True, timeout=2.5)
-        tapped = False
-        if root is not None:
-            done_hits = find_by_text(root, ("xong", "done"), exact=True)
-            if not done_hits:
-                done_hits = find_by_text(root, ("hủy", "cancel", "đóng"), exact=True)
-            if done_hits:
-                btn = done_hits[0].clickable_target()
-                self._last_tap_desc = f"picker_done({btn.bounds.cx},{btn.bounds.cy})"
-                self.bridge.tap(btn.bounds.cx, btn.bounds.cy, jitter=False)
-                tapped = True
-        if not tapped:
-            dx = int(self._screen_w * 0.88)
-            dy = int(self._screen_h * 0.08)
-            self._last_tap_desc = f"picker_done({dx},{dy})"
-            self.bridge.tap(dx, dy, jitter=False)
-
+        """Close accidental Android 'Chọn hình ảnh' picker via system Back button and cancel stuck task."""
+        self._log("INFO", "Phát hiện màn hình Chọn hình ảnh -> bấm nút Quay về (Back) để thoát")
+        self._last_tap_desc = "back_key"
+        self.bridge.press_back()
         if self._wait(0.85):
             return False
 
         fg2 = self.bridge.get_foreground_package()
         if self._is_photo_picker_pkg(fg2):
             self.bridge.press_back()
-            if self._wait(0.6):
+            if self._wait(0.7):
                 return False
-            pkg = self._detect_browser_package("")
-            self.bridge.bring_app_to_front(pkg)
-            if self._wait(0.6):
-                return False
+            fg3 = self.bridge.get_foreground_package()
+            if self._is_photo_picker_pkg(fg3):
+                pkg = self._detect_browser_package("")
+                self.bridge.bring_app_to_front(pkg)
+                if self._wait(0.6):
+                    return False
 
         self._chrome_opaque = False
         self._in_modal_chain = False
@@ -866,7 +853,7 @@ class AutoTaskEngine:
                     ig_status=last_ig,
                     url=last_url,
                     ui_type=last_ui,
-                    note="Đã bấm Xong đóng Chọn hình ảnh",
+                    note="Đã bấm Quay về đóng Chọn hình ảnh",
                 )
                 return False
             if "android" in fg and fg != "com.android.chrome" and "browser" not in fg:

@@ -2136,10 +2136,8 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
                 }[self.screen]
 
             def tap(self, x: int, y: int, jitter: bool = True) -> bool:
-                if self.fg == "com.android.permissioncontroller" and abs(x - 630) <= 40 and abs(y - 100) <= 30:
-                    self.steps.append("xong")
-                    self.fg = "com.android.chrome"
-                    self.screen = "banner"
+                if self.fg == "com.android.permissioncontroller":
+                    self.steps.append(f"unexpected_tap({x},{y})")
                 elif self.screen == "banner" and abs(x - 600) <= 50 and abs(y - 320) <= 40:
                     self.steps.append("tiep_tuc")
                     self.screen = "action_stuck"
@@ -2165,7 +2163,11 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
                 return True
 
             def press_back(self) -> bool:
-                if self.screen in ("ig_follow", "ig_done"):
+                if self.fg == "com.android.permissioncontroller":
+                    self.steps.append("back")
+                    self.fg = "com.android.chrome"
+                    self.screen = "banner"
+                elif self.screen in ("ig_follow", "ig_done"):
                     self.screen = "action"
                 return True
 
@@ -2208,9 +2210,9 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         engine.check_bridge()
         engine._chrome_opaque = True
 
-        # Cycle 1 fails fast on picker -> clicks Xong -> Tiếp tục -> Hủy nhiệm vụ -> Có, hủy -> IG tab
+        # Cycle 1 fails fast on picker -> presses Back -> Tiếp tục -> Hủy nhiệm vụ -> Có, hủy -> IG tab
         self.assertFalse(engine.run_single_cycle())
-        self.assertEqual(bridge.steps, ["xong", "tiep_tuc", "huy", "co_huy", "ig_chip"])
+        self.assertEqual(bridge.steps, ["back", "tiep_tuc", "huy", "co_huy", "ig_chip"])
         self.assertEqual(bridge.screen, "ig_list")
 
         # Cycle 2 runs normally and completes!
