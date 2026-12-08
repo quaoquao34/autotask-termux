@@ -3125,6 +3125,88 @@ class TestChromeOnlyAndUmo16x9(unittest.TestCase):
         self.assertEqual(br.pre_start_captures, 1)
         self.assertEqual(br.screen, "next")
 
+    def test_xml_task_list_no_modal_avoids_20s_fail_and_checks_low_quota(self) -> None:
+        task_list_xml = parse_ui_xml(
+            "<hierarchy rotation='0'><node package='com.android.chrome' bounds='[0,0][720,1280]'>"
+            "<node resource-id='com.android.chrome:id/url_bar' text='pr.social/tasks' bounds='[80,40][640,95]'/>"
+            "<node text='PR Nhiệm vụ' bounds='[20,150][300,200]'/>"
+            "</node></hierarchy>"
+        )
+        list_no_digits_png = _make_probe_png(720, 1280, light_theme=True)
+        low_4_png = _make_probe_png(720, 1280, light_theme=True, ig_chip_digits="4")
+
+        class _XmlListBridge:
+            def __init__(self, png: bytes) -> None:
+                self.png = png
+                self.taps: list[tuple[int, int]] = []
+                self.swipes = 0
+                self.open_urls: list[str] = []
+
+            def check_connection(self) -> BridgeStatus:
+                return BridgeStatus(True, "su", "SU OK", 720, 1280)
+
+            def run_shell(self, command: str, timeout: float = 15.0) -> CommandResult:
+                return CommandResult(0, "", "")
+
+            def get_foreground_package(self) -> str:
+                return "com.android.chrome"
+
+            def dump_ui(self, fast: bool = False, timeout: float | None = None):
+                return task_list_xml
+
+            def capture_screen_png(self) -> bytes:
+                return self.png
+
+            def tap(self, x: int, y: int, jitter: bool = True) -> bool:
+                self.taps.append((x, y))
+                return True
+
+            def press_back(self) -> bool:
+                return True
+
+            def swipe(self, *args, **kwargs) -> bool:
+                self.swipes += 1
+                return True
+
+            def open_url(self, url: str, *args, **kwargs) -> bool:
+                self.open_urls.append(url)
+                return True
+
+            def bring_app_to_front(self, *args, **kwargs) -> bool:
+                return True
+
+            def notify_toast(self, *args, **kwargs) -> None:
+                return None
+
+        cfg = EngineConfig(
+            backend="su",
+            click_mode="hybrid",
+            social_target="chrome",
+            action_delay_min=0.01,
+            action_delay_max=0.02,
+            toast_enabled=False,
+            human_jitter=False,
+        )
+
+        # 1) Empty / no-modal TASK_LIST must pull-to-refresh instead of falling through to 20s social fail + open_url spam
+        br1 = _XmlListBridge(list_no_digits_png)
+        eng1 = AutoTaskEngine(bridge=br1, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        eng1.check_bridge()
+        self.assertFalse(eng1.run_single_cycle())
+        self.assertEqual(eng1.state.fail_tasks, 0)
+        self.assertEqual(br1.open_urls, [])
+        self.assertGreaterEqual(br1.swipes, 1)
+
+        # 2) XML TASK_LIST with <= 4 tasks enters WAITING_TASKS immediately without tapping task_card(360,772)
+        br2 = _XmlListBridge(low_4_png)
+        eng2 = AutoTaskEngine(bridge=br2, config=cfg, state=EngineState(), sleep_fn=lambda _: None)
+        eng2.check_bridge()
+        self.assertFalse(eng2.run_single_cycle())
+        self.assertEqual(eng2.state.status, EngineStatus.WAITING_TASKS)
+        self.assertEqual(eng2.state.ig_remaining_tasks, 4)
+        self.assertEqual(br2.taps, [])
+        self.assertEqual(br2.open_urls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -723,6 +723,12 @@ class AutoTaskEngine:
                     return "LINK_TAPPED"
                 if lay2 == "MODAL_NO_SLOTS":
                     return "SKIPPED_NO_SLOTS"
+                if lay2 == "TASK_LIST":
+                    return "NO_MODAL"
+                if lay2 in ("MODAL_START", "MODAL_COUNTDOWN"):
+                    return self._start_modal_and_open_link(
+                        initial_png=getattr(self, "_last_skip_png", None) if lay2 == "MODAL_START" else None
+                    )
             elif layout == "MODAL_ACTION":
                 self._tap_detected_link(param)
                 return "LINK_TAPPED"
@@ -734,7 +740,7 @@ class AutoTaskEngine:
             self._last_tap_desc = f"xml_start({sx},{sy})"
             self._set_status(EngineStatus.RUNNING, f"Bấm Bắt đầu ({sx}, {sy})")
             self.bridge.tap(sx, sy, jitter=self.config.human_jitter)
-            if self._wait(1.2):
+            if self._wait(0.85):
                 return "STOPPED"
             if has_cap:
                 post_png = self._capture_chrome_png()
@@ -1633,15 +1639,29 @@ class AutoTaskEngine:
                         self._consecutive_failures = 0
                         return True
             elif screen.screen_type == PrSocialScreenType.TASK_LIST:
-                if (
-                    callable(getattr(self.bridge, "capture_screen_png", None))
-                    and self._select_ig_chip_if_all_tab()
-                ):
-                    refreshed = self._dump_ui(fast=True, timeout=2.5)
-                    if refreshed is not None:
-                        ref_screen = analyze_pr_social_screen(refreshed, self._enabled_platforms())
-                        if ref_screen.screen_type == PrSocialScreenType.TASK_LIST:
-                            screen = ref_screen
+                has_cap = callable(getattr(self.bridge, "capture_screen_png", None))
+                if has_cap:
+                    png_list = self._capture_chrome_png()
+                    if png_list and probe_active_task_continue_btn(png_list) is not None:
+                        if self._cancel_stuck_active_task():
+                            png_list = self._capture_chrome_png()
+                    if self._select_ig_chip_if_all_tab(png_list):
+                        refreshed = self._dump_ui(fast=True, timeout=2.5)
+                        if refreshed is not None:
+                            ref_screen = analyze_pr_social_screen(refreshed, self._enabled_platforms())
+                            if ref_screen.screen_type == PrSocialScreenType.TASK_LIST:
+                                screen = ref_screen
+                        png_list = self._capture_chrome_png()
+                    ig_cnt = self._update_ig_remaining_from_png(png_list)
+                    paused_q, reloaded_q = self._pause_if_below_quota("TASK_LIST", ig_cnt)
+                    if paused_q:
+                        return False
+                    if reloaded_q is not None:
+                        refreshed_q = self._dump_ui(fast=True, timeout=2.5)
+                        if refreshed_q is not None:
+                            ref_screen_q = analyze_pr_social_screen(refreshed_q, self._enabled_platforms())
+                            if ref_screen_q.screen_type == PrSocialScreenType.TASK_LIST:
+                                screen = ref_screen_q
                 task = screen.top_card_task or TaskItem(
                     self._primary_enabled_platform(), TaskAction.FOLLOW, handle="@task"
                 )
@@ -1662,14 +1682,21 @@ class AutoTaskEngine:
                     )
                 else:
                     self._tap_point("task_card", "Bấm thẻ nhiệm vụ đầu")
-                if self._wait(0.85):
+                if self._wait(0.6):
                     return False
-                if callable(getattr(self.bridge, "capture_screen_png", None)):
+                if has_cap:
                     res = self._start_xml_modal_and_open_link()
                     if res == "STOPPED":
                         return False
                     if res == "SKIPPED_LIKE":
                         self._enter_like_waiting_pause()
+                        return False
+                    if res == "SKIPPED_LOW_QUOTA":
+                        paused_k, _ = self._pause_if_below_quota("TASK_LIST", self.state.ig_remaining_tasks)
+                        return not paused_k
+                    if res == "NO_MODAL":
+                        self._log("INFO", "Không thấy nhiệm vụ mở ra — đang reload trang pr.social/tasks...")
+                        self._refresh_pr_social_list()
                         return False
                     if res == "SKIPPED_NO_SLOTS":
                         self._consecutive_failures = 0
@@ -1677,7 +1704,7 @@ class AutoTaskEngine:
                         return True
                 else:
                     self._tap_point("start_btn", "Bấm Bắt đầu")
-                    if self._wait(1.2):
+                    if self._wait(0.85):
                         return False
                     self._tap_point("link_btn", "Bấm link mở app")
             elif screen.screen_type == PrSocialScreenType.TASK_MODAL_START:
@@ -1697,6 +1724,13 @@ class AutoTaskEngine:
                     self.state.current_task = task
                 res = self._start_xml_modal_and_open_link(screen.start_button)
                 if res == "STOPPED":
+                    return False
+                if res == "SKIPPED_LOW_QUOTA":
+                    paused_k, _ = self._pause_if_below_quota("TASK_LIST", self.state.ig_remaining_tasks)
+                    return not paused_k
+                if res == "NO_MODAL":
+                    self._log("INFO", "Không thấy nhiệm vụ mở ra — đang reload trang pr.social/tasks...")
+                    self._refresh_pr_social_list()
                     return False
                 if res in ("SKIPPED_NO_SLOTS", "SKIPPED_LIKE"):
                     self._consecutive_failures = 0
